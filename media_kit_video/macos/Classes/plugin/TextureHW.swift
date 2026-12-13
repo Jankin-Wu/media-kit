@@ -148,6 +148,7 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
 
   private func disposePixelBuffer() {
     textureContexts.reinit(objects: [], skipCheckArgs: true)
+    CVOpenGLTextureCacheFlush(textureCache, 0)
   }
 
   public func render(_ size: CGSize) {
