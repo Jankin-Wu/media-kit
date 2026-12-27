@@ -468,6 +468,14 @@ final class OutputSession {
     )
     let applied = applyColorForCurrentStateLocked(force: false)
     if applied {
+      lock.lock()
+      renderDirty = true
+      forceNextDraw = true
+      let v = view
+      lock.unlock()
+      DispatchQueue.main.async { [weak v] in
+        v?.playbackLayer?.setNeedsDisplay()
+      }
       return ["ack": "accepted", "applied": true, "revision": revision]
     }
     return ["ack": "accepted", "applied": false, "revision": revision]
@@ -503,6 +511,11 @@ final class OutputSession {
         let layer = self.view?.playbackLayer
         layer?.wantsEDR = config.edr
         layer?.colorSpaceLabel = DisplayColorPolicy.layerColorSpace(for: config.layerColorSpace)
+        self.lock.lock()
+        self.renderDirty = true
+        self.forceNextDraw = true
+        self.lock.unlock()
+        layer?.setNeedsDisplay()
       }
       emit(event: "colorApplied", payload: [
         "revision": colorRevision,

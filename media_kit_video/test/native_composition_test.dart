@@ -784,4 +784,86 @@ void main() {
       expect(completed, isTrue);
     });
   });
+  group('NativeCompositionController start ordering', () {
+    test('queues beginMedia and color until prepare and contextReady',
+        () async {
+      final commands = _FakeCommands();
+      final events = _FakeEvents();
+      final controller = NativeCompositionController.create(
+        _fakePlayer(),
+        options: _nativeOptions,
+        commands: commands,
+        events: events.asTransport(),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final generation = controller.beginMedia(9);
+      controller.setColorIntent(const ColorIntent(forceSdr: true));
+      expect(commands.envelopesFor('beginMedia'), isEmpty);
+      expect(commands.envelopesFor('color'), isEmpty);
+
+      commands.prepareCompleter.complete(<String, Object?>{
+        'bindingId': 4,
+        'outputEpoch': 1,
+      });
+      await Future<void>.delayed(Duration.zero);
+      // Binding response alone is not readiness: wait for contextReady.
+      expect(commands.envelopesFor('beginMedia'), isEmpty);
+
+      events.controller.add(<String, Object?>{
+        'v': 1,
+        'hostId': controller.hostId,
+        'bindingId': 4,
+        'outputEpoch': 1,
+        'eventSeq': 1,
+        'op': 'contextReady',
+        'payload': <String, Object?>{'activeRenderer': 'gpu-next'},
+      });
+      await controller.ready;
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      final begins = commands.envelopesFor('beginMedia');
+      expect(begins, hasLength(1));
+      expect((begins.single['payload'] as Map)['mediaGen'], generation);
+      final colors = commands.envelopesFor('color');
+      expect(colors, hasLength(1));
+      expect((colors.single['payload'] as Map)['forceSdr'], isTrue);
+      await controller.dispose();
+    });
+
+    test('only latest queued beginMedia is sent before ready', () async {
+      final commands = _FakeCommands();
+      final events = _FakeEvents();
+      final controller = NativeCompositionController.create(
+        _fakePlayer(),
+        options: _nativeOptions,
+        commands: commands,
+        events: events.asTransport(),
+      );
+      await Future<void>.delayed(Duration.zero);
+      controller.beginMedia(1);
+      controller.beginMedia(2);
+      commands.prepareCompleter.complete(<String, Object?>{
+        'bindingId': 5,
+        'outputEpoch': 1,
+      });
+      events.controller.add(<String, Object?>{
+        'v': 1,
+        'hostId': controller.hostId,
+        'bindingId': 5,
+        'outputEpoch': 1,
+        'eventSeq': 1,
+        'op': 'contextReady',
+        'payload': <String, Object?>{'activeRenderer': 'gpu-next'},
+      });
+      await controller.ready;
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      final begins = commands.envelopesFor('beginMedia');
+      expect(begins, hasLength(1));
+      expect((begins.single['payload'] as Map)['mediaGen'], 2);
+      await controller.dispose();
+    });
+  });
 }

@@ -57,17 +57,20 @@ class NativeCompositionController implements CompositionVideoHost {
     required CompositionCommands commands,
     required Stream<Object?> events,
     required Future<int> Function() handleProvider,
+    required Future<void> Function() videoOutputConfigurator,
     VideoController? videoController,
   })  : _player = player,
         _videoController = videoController ?? _createVideoController(player),
         _options = options,
         _hostId = hostId,
         _commands = commands,
-        _handleProvider = handleProvider {
+        _handleProvider = handleProvider,
+        _videoOutputConfigurator = videoOutputConfigurator {
     final host = _videoController.nativeHost;
     if (host is NativeVideoHost && videoController == null) {
       host.attachReadiness(_readyCompleter.future);
     }
+    unawaited(_configureVideoOutput());
     _eventSubscription = events.listen(
       _handleEvent,
       onError: (Object error, StackTrace stackTrace) {
@@ -86,6 +89,44 @@ class NativeCompositionController implements CompositionVideoHost {
   static VideoController _createVideoController(Player player) {
     final host = NativeVideoHost(player, const VideoControllerConfiguration());
     return VideoController(player, nativeHost: host);
+  }
+
+  Future<void> _configureVideoOutput() async {
+    if (_disposed) return;
+    final supported = CompositionPlatformCapabilities.resolveSupport(
+      platformOverride: _options.platformSupportOverride,
+    );
+    if (!supported ||
+        _options.presentation == NativeCompositionPresentation.textureOnly) {
+      return;
+    }
+    try {
+      await _videoOutputConfigurator();
+    } catch (error) {
+      debugPrint(
+          'NativeCompositionController: video output setup failed: $error');
+    }
+  }
+
+  /// Enables video decoding for the composition host without defaulting part
+  /// of the decode path: `vo=libmpv` routes frames through the render API and
+  /// `vid=auto` overrides the Player's audio-first default. The host never
+  /// touches `hwdec`, preserving the caller's decode mode.
+  ///
+  /// The composition handshake can start before mpv finishes initializing
+  /// (the application creates the controller right after constructing the
+  /// Player). Waiting for `waitForPlayerInitialization` before writing is the
+  /// only way to make sure these properties are not sent into a not-yet
+  /// allocated mpv context; the writes themselves use
+  /// `waitForInitialization: false` so they never wait on the legacy
+  /// video-controller gate completed later in this handshake.
+  @visibleForTesting
+  static Future<void> defaultVideoOutputConfigurator(Player player) async {
+    final platform = player.platform;
+    if (platform is! NativePlayer) return;
+    await platform.waitForPlayerInitialization;
+    await platform.setProperty('vo', 'libmpv', waitForInitialization: false);
+    await platform.setProperty('vid', 'auto', waitForInitialization: false);
   }
 
   /// Creates a controller synchronously for [player].
@@ -116,6 +157,7 @@ class NativeCompositionController implements CompositionVideoHost {
       commands: useNativeCommands,
       events: useNativeEvents.stream,
       handleProvider: () => player.platform?.handle ?? Future<int>.value(0),
+      videoOutputConfigurator: () => defaultVideoOutputConfigurator(player),
     );
   }
 
@@ -125,6 +167,7 @@ class NativeCompositionController implements CompositionVideoHost {
   final String _hostId;
   final CompositionCommands _commands;
   final Future<int> Function() _handleProvider;
+  final Future<void> Function() _videoOutputConfigurator;
 
   /// The single [VideoController] owned by this composition host.
   VideoController get videoController => _videoController;
@@ -205,6 +248,95 @@ class NativeCompositionController implements CompositionVideoHost {
   CompositionCapabilities get capabilities => _status.value.capabilities;
 
   NativeCompositionHost _host = NativeCompositionHost.texture;
+
+  /// Media generations started before the binding was confirmed. Only the
+  /// latest one reaches the native host; older starts are skipped so a burst
+  /// of opens never replies `stale` and stalls first-frame gating.
+  final List<int> _pendingMediaStarts = <int>[];
+  final Map<int, int> _pendingRequestTokens = <int, int>{};
+  int? _lastNativeMediaGen;
+  bool _hasAckedMedia = false;
+
+  /// Color intent last requested by the caller; replayed once the binding is
+  /// confirmed because the first intent is usually pushed before `prepare`
+  /// finishes.
+  ColorIntent? _pendingColorIntent;
+
+  /// Commands sent while the binding was still being prepared. They are kept
+  /// in order and flushed once the binding is confirmed.
+  final List<_PendingCommand> _pendingCommands = <_PendingCommand>[];
+
+  bool get _bindingReady =>
+      _host == NativeCompositionHost.native && _bindingConfirmed;
+
+  void _enqueuePendingCommand(
+    String op,
+    Map<String, Object?> payload, {
+    int? mediaGen,
+    int? timelineGen,
+  }) {
+    _pendingCommands.add(
+      _PendingCommand(
+        op: op,
+        payload: payload,
+        mediaGen: mediaGen ?? _mediaGeneration,
+        timelineGen: timelineGen ?? _timelineGeneration,
+      ),
+    );
+  }
+
+  Future<void> _flushPendingCommands() async {
+    if (_disposed || !_bindingReady) return;
+    while (_pendingCommands.isNotEmpty) {
+      final command = _pendingCommands.removeAt(0);
+      if (_disposed || !_bindingReady) break;
+      if (command.mediaGen != null &&
+          _hasAckedMedia &&
+          command.mediaGen != _lastNativeMediaGen) {
+        continue;
+      }
+      await _sendCommand(
+        command.op,
+        command.payload,
+        mediaGen: command.mediaGen,
+        timelineGen: command.timelineGen,
+      );
+    }
+  }
+
+  Future<void> _flushPendingColorIntent() async {
+    if (_disposed || !_bindingReady) return;
+    final intent = _pendingColorIntent;
+    if (intent == null) return;
+    _pendingColorIntent = null;
+    await _sendCommand(
+      'color',
+      <String, Object?>{
+        'revision': _colorRevision,
+        ...intent.toWire(),
+      },
+    );
+  }
+
+  Future<void> _sendPendingMediaStart() async {
+    if (_disposed || !_bindingReady) return;
+    if (_pendingMediaStarts.isEmpty) return;
+    final generation = _pendingMediaStarts.removeLast();
+    for (final skipped in _pendingMediaStarts) {
+      _pendingRequestTokens.remove(skipped);
+    }
+    _pendingMediaStarts.clear();
+    final token = _pendingRequestTokens.remove(generation) ?? 0;
+    await _sendCommand(
+      'beginMedia',
+      <String, Object?>{
+        'mediaGen': generation,
+        'requestToken': token,
+      },
+      mediaGen: generation,
+      timelineGen: 0,
+    );
+  }
 
   // ----------------------------------------------------------------
   // Handshake
@@ -295,6 +427,9 @@ class NativeCompositionController implements CompositionVideoHost {
       );
 
       await _flushPendingViewport(attempt);
+      if (_nativeReady) {
+        await _flushReadyCommands();
+      }
 
       // The native context may have signalled readiness through the event
       // stream while `prepare` was in flight. If not, poll until the binding
@@ -456,6 +591,11 @@ class NativeCompositionController implements CompositionVideoHost {
   void _fallbackToTexture(String reason) {
     if (_disposed) return;
     _cancelBindingTimers();
+    _pendingCommands.clear();
+    _pendingMediaStarts.clear();
+    _pendingRequestTokens.clear();
+    _lastNativeMediaGen = null;
+    _hasAckedMedia = false;
     final needsDetach = _bindingConfirmed || _nativeReady;
     final bindingId = _bindingId;
     _bindingConfirmed = false;
@@ -508,9 +648,18 @@ class NativeCompositionController implements CompositionVideoHost {
   }
 
   void _completeReady(ReadyResult result) {
-    if (!_readyCompleter.isCompleted) {
-      _readyCompleter.complete(result);
+    if (_readyCompleter.isCompleted) return;
+    _readyCompleter.complete(result);
+    if (result.isNativeReady) {
+      unawaited(_flushReadyCommands());
     }
+  }
+
+  Future<void> _flushReadyCommands() async {
+    if (_disposed || !_bindingReady) return;
+    await _sendPendingMediaStart();
+    await _flushPendingCommands();
+    await _flushPendingColorIntent();
   }
 
   /// Completes the legacy `VideoController`/`Player` initialization gate
@@ -735,6 +884,12 @@ class NativeCompositionController implements CompositionVideoHost {
     return NativeCompositionAck.stale;
   }
 
+  /// Whether [generation] is the media generation the native host has
+  /// actually accepted. Commands for a newer or older generation are held
+  /// back until the matching `beginMedia` is acknowledged.
+  bool isMediaGenerationActive(int generation) =>
+      !_hasAckedMedia || _lastNativeMediaGen == generation;
+
   Future<NativeCompositionAck> _sendCommand(
     String op,
     Map<String, Object?> payload, {
@@ -745,20 +900,63 @@ class NativeCompositionController implements CompositionVideoHost {
     if (_host != NativeCompositionHost.native || !_bindingConfirmed) {
       return NativeCompositionAck.stale;
     }
-    try {
-      final result = await _commands.invoke(
-        op,
+    final gen = mediaGen ?? _mediaGeneration;
+    if (op == 'beginMedia') {
+      final isLatest = gen == _mediaGeneration;
+      if (!isLatest || (_hasAckedMedia && gen <= (_lastNativeMediaGen ?? 0))) {
+        return NativeCompositionAck.stale;
+      }
+      final ack = await _invokeCommand(
         CompositionEnvelope(
           op: op,
           hostId: _hostId,
           bindingId: _bindingId,
           outputEpoch: _outputEpoch,
-          mediaGen: mediaGen ?? _mediaGeneration,
+          mediaGen: gen,
           timelineGen: timelineGen ?? _timelineGeneration,
           seq: ++_seq,
           payload: payload,
         ).toWire(),
       );
+      if (ack == NativeCompositionAck.accepted) {
+        _hasAckedMedia = true;
+        _lastNativeMediaGen = gen;
+        if (isLatest) {
+          await _flushPendingCommands();
+          await _flushPendingColorIntent();
+        }
+      }
+      return ack;
+    }
+    // Viewport and color policy are media-independent; layout and the initial
+    // color intent must be accepted before `beginMedia` too. Other commands
+    // for a generation that is not yet acknowledged are retained by their
+    // callers until its media start is accepted.
+    if (op != 'beginMedia' &&
+        op != 'viewport' &&
+        op != 'color' &&
+        _hasAckedMedia &&
+        gen != _lastNativeMediaGen) {
+      return NativeCompositionAck.stale;
+    }
+    return _invokeCommand(
+      CompositionEnvelope(
+        op: op,
+        hostId: _hostId,
+        bindingId: _bindingId,
+        outputEpoch: _outputEpoch,
+        mediaGen: gen,
+        timelineGen: timelineGen ?? _timelineGeneration,
+        seq: ++_seq,
+        payload: payload,
+      ).toWire(),
+    );
+  }
+
+  Future<NativeCompositionAck> _invokeCommand(Map<String, Object?> wire) async {
+    final op = wire['op'] as String? ?? '';
+    try {
+      final result = await _commands.invoke(op, wire);
       return _classifyAck(result);
     } catch (error) {
       final classified = classifyCompositionError(error);
@@ -803,6 +1001,13 @@ class NativeCompositionController implements CompositionVideoHost {
     _lastClockTimelineGeneration = null;
     _seenDanmakuIds.clear();
     _batchCounter = 0;
+    _pendingCommands.clear();
+    _pendingMediaStarts
+      ..clear()
+      ..add(generation);
+    _pendingRequestTokens
+      ..clear()
+      ..[generation] = requestToken;
 
     final pending = List<Completer<FirstFrameResult>>.of(
       _firstFrameWaiters.values,
@@ -820,17 +1025,9 @@ class NativeCompositionController implements CompositionVideoHost {
 
     _updateStatus(mediaGen: generation, timelineGen: 0);
 
-    unawaited(
-      _sendCommand(
-        'beginMedia',
-        <String, Object?>{
-          'mediaGen': generation,
-          'requestToken': requestToken,
-        },
-        mediaGen: generation,
-        timelineGen: 0,
-      ),
-    );
+    if (_bindingReady) {
+      unawaited(_sendPendingMediaStart());
+    }
     return generation;
   }
 
@@ -882,15 +1079,15 @@ class NativeCompositionController implements CompositionVideoHost {
   int setColorIntent(ColorIntent intent) {
     final revision = ++_colorRevision;
     if (_disposed) return revision;
-    unawaited(
-      _sendCommand(
-        'color',
-        <String, Object?>{
-          'revision': revision,
-          ...intent.toWire(),
-        },
-      ),
-    );
+    final payload = <String, Object?>{
+      'revision': revision,
+      ...intent.toWire(),
+    };
+    if (!_bindingReady) {
+      _pendingColorIntent = intent;
+      return revision;
+    }
+    unawaited(_sendCommand('color', payload));
     return revision;
   }
 
@@ -898,15 +1095,15 @@ class NativeCompositionController implements CompositionVideoHost {
   /// clears the native layer immediately.
   NativeCompositionAck setSubtitle(SubtitleSnapshot snapshot) {
     final revision = ++_subtitleRevision;
-    unawaited(
-      _sendCommand(
-        'subtitle',
-        <String, Object?>{
-          'revision': revision,
-          ...snapshot.toWire(),
-        },
-      ),
-    );
+    final payload = <String, Object?>{
+      'revision': revision,
+      ...snapshot.toWire(),
+    };
+    if (!_bindingReady || !isMediaGenerationActive(_mediaGeneration)) {
+      _enqueuePendingCommand('subtitle', payload);
+      return NativeCompositionAck.accepted;
+    }
+    unawaited(_sendCommand('subtitle', payload));
     return NativeCompositionAck.accepted;
   }
 
@@ -932,6 +1129,10 @@ class NativeCompositionController implements CompositionVideoHost {
       toUs: batch.toUs,
       items: filtered,
     );
+    if (!_bindingReady || !isMediaGenerationActive(_mediaGeneration)) {
+      _enqueuePendingCommand('danmaku', filteredBatch.toWire());
+      return NativeCompositionAck.accepted;
+    }
     unawaited(_sendCommand('danmaku', filteredBatch.toWire()));
     return NativeCompositionAck.accepted;
   }
@@ -949,6 +1150,10 @@ class NativeCompositionController implements CompositionVideoHost {
     }
     if (_lastClock == clock) return NativeCompositionAck.accepted;
     _lastClock = clock;
+    if (!_bindingReady || !isMediaGenerationActive(_mediaGeneration)) {
+      _enqueuePendingCommand('clock', clock.toWire());
+      return NativeCompositionAck.accepted;
+    }
     unawaited(_sendCommand('clock', clock.toWire()));
     return NativeCompositionAck.accepted;
   }
@@ -965,15 +1170,15 @@ class NativeCompositionController implements CompositionVideoHost {
       return NativeCompositionAck.invalid;
     }
     final revision = ++_optionsRevision;
-    unawaited(
-      _sendCommand(
-        'options',
-        <String, Object?>{
-          'revision': revision,
-          ...options.toWire(),
-        },
-      ),
-    );
+    final payload = <String, Object?>{
+      'revision': revision,
+      ...options.toWire(),
+    };
+    if (!_bindingReady || !isMediaGenerationActive(_mediaGeneration)) {
+      _enqueuePendingCommand('options', payload);
+      return NativeCompositionAck.accepted;
+    }
+    unawaited(_sendCommand('options', payload));
     return NativeCompositionAck.accepted;
   }
 
@@ -991,17 +1196,16 @@ class NativeCompositionController implements CompositionVideoHost {
     _lastClockTimelineGeneration = generation;
     _seenDanmakuIds.clear();
     _updateStatus(timelineGen: generation);
-    unawaited(
-      _sendCommand(
-        'resetTimeline',
-        <String, Object?>{
-          'timelineGen': generation,
-          'reason': reason,
-          'targetUs': targetUs,
-        },
-        timelineGen: generation,
-      ),
-    );
+    final payload = <String, Object?>{
+      'timelineGen': generation,
+      'reason': reason,
+      'targetUs': targetUs,
+    };
+    if (!_bindingReady || !isMediaGenerationActive(_mediaGeneration)) {
+      _enqueuePendingCommand('resetTimeline', payload, timelineGen: generation);
+      return NativeCompositionAck.accepted;
+    }
+    unawaited(_sendCommand('resetTimeline', payload, timelineGen: generation));
     return NativeCompositionAck.accepted;
   }
 
@@ -1143,6 +1347,20 @@ class NativeCompositionController implements CompositionVideoHost {
   /// setup had failed, without waiting for the binding timeout.
   @visibleForTesting
   void debugFallbackToTexture(String reason) => _fallbackToTexture(reason);
+}
+
+class _PendingCommand {
+  const _PendingCommand({
+    required this.op,
+    required this.payload,
+    this.mediaGen,
+    this.timelineGen,
+  });
+
+  final String op;
+  final Map<String, Object?> payload;
+  final int? mediaGen;
+  final int? timelineGen;
 }
 
 T _decodeEnum<T extends Enum>(List<T> values, Object? raw, T fallback) {
