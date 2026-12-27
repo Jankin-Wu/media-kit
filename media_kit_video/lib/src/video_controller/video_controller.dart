@@ -12,6 +12,7 @@ import 'package:media_kit_video/src/video_controller/platform_video_controller.d
 import 'package:media_kit_video/src/video_controller/native_video_controller/native_video_controller.dart';
 import 'package:media_kit_video/src/video_controller/android_video_controller/android_video_controller.dart';
 import 'package:media_kit_video/src/video_controller/web_video_controller/web_video_controller.dart';
+import 'package:media_kit_video/src/native_composition/composition_platform.dart';
 
 /// {@template video_controller}
 ///
@@ -68,12 +69,31 @@ class VideoController {
   /// [Rect] of the video output, received from the native implementation.
   final ValueNotifier<Rect?> rect = ValueNotifier<Rect?>(null);
 
+  /// Optional native composition hook. When non-null, the legacy texture
+  /// controller will not create its own texture output; the composition host
+  /// owns the single video output for this [player] instead.
+  ///
+  /// This is only set by [NativeCompositionController.create]; all existing
+  /// call sites keep the default texture behavior unchanged.
+  NativeVideoHost? nativeHost;
+
   /// {@macro video_controller}
   VideoController(
     this.player, {
     VideoControllerConfiguration configuration =
         const VideoControllerConfiguration(),
+    this.nativeHost,
   }) {
+    if (nativeHost != null) {
+      // The composition host owns the single video output for this Player.
+      // It completes the [platform] future with a controller that does not
+      // register a second native output, and it independently completes
+      // [player.platform.videoControllerCompleter] once its handshake ends.
+      platform.complete(nativeHost!);
+      notifier.value = nativeHost;
+      return;
+    }
+
     player.platform?.isVideoControllerAttached = true;
 
     () async {

@@ -1,0 +1,207 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import QuartzCore
+
+/// Transparent, non-interactive view that draws the native subtitle and
+/// danmaku layers above the video.
+///
+/// It never accepts pointer input (`hitTest` returns nil) so Flutter owns all
+/// interaction. Text is drawn with Core Text/AppKit attributed strings on the
+/// main thread; a display timer advances animated danmaku while active.
+final class OverlayHost: NSView {
+  /// Current geometry in logical points, relative to the viewport's top-left.
+  var geometry: CompositionGeometry = .zero {
+    didSet {
+      if oldValue != geometry { needsDisplay = true }
+    }
+  }
+
+  /// Clock/danmaku/subtitle state. Mutated on the main thread only.
+  let timeline = OverlayTimeline()
+
+  private var displayTimer: Timer?
+  private var cachedMeasurements: [String: CGFloat] = [:]
+  private var cachedFontSize: CGFloat = 0
+
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    layer?.backgroundColor = NSColor.clear.cgColor
+    layer?.isOpaque = false
+    // Overlay views must never steal events from Flutter's gesture detector.
+    canDrawSubviewsIntoLayer = false
+  }
+
+  required init?(coder: NSCoder) {
+    super.init(coder: coder)
+  }
+
+  override var isOpaque: Bool { false }
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window == nil {
+      stopTimer()
+    } else {
+      updateTimer()
+    }
+  }
+
+  /// Schedules a display around the next frame while there is animated content.
+  func refresh() {
+    updateTimer()
+    needsDisplay = true
+  }
+
+  private func updateTimer() {
+    let shouldAnimate = !timeline.subtitle.lines.isEmpty
+    if shouldAnimate, displayTimer == nil, window != nil {
+      let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        guard let self = self else { return }
+        self.needsDisplay = true
+      }
+      RunLoop.main.add(timer, forMode: .common)
+      displayTimer = timer
+    } else if !shouldAnimate {
+      stopTimer()
+    }
+  }
+
+  private func stopTimer() {
+    displayTimer?.invalidate()
+    displayTimer = nil
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    _ = dirtyRect
+    guard let context = NSGraphicsContext.current?.cgContext else { return }
+    context.clear(bounds)
+
+    let visible = geometry.visibleRect
+    let position = timeline.position()
+    let visibleRect = NSRect(
+      x: visible.minX,
+      y: bounds.height - visible.maxY,
+      width: visible.width,
+      height: visible.height
+    )
+
+    drawDanmaku(context: context, visibleRect: visibleRect, positionUs: position)
+    drawSubtitle(context: context, visibleRect: visibleRect)
+  }
+
+  private func drawDanmaku(
+    context: CGContext,
+    visibleRect: NSRect,
+    positionUs: Int64
+  ) {
+    let options = timeline.options
+    let fontSize = CGFloat(options.fontSize)
+    let placements = timeline.activeDanmaku(
+      visibleRect: CGRect(
+        x: visibleRect.minX,
+        y: visibleRect.minY,
+        width: visibleRect.width,
+        height: visibleRect.height
+      ),
+      positionUs: positionUs
+    ) { item, size in
+      measure(item.text, fontSize: size)
+    }
+    guard !placements.isEmpty else { return }
+    context.saveGState()
+    context.clip(to: visibleRect)
+    for placement in placements {
+      let color = NSColor(argb: placement.item.argb)
+      let attributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: fontSize, weight: .medium),
+        .foregroundColor: color,
+      ]
+      let text = NSAttributedString(string: placement.item.text, attributes: attributes)
+      // AppKit coordinates are bottom-left; the protocol is top-left.
+      let origin = NSPoint(
+        x: placement.x + visibleRect.minX,
+        y: visibleRect.maxY - placement.y - placement.height
+      )
+      text.draw(at: origin)
+    }
+    context.restoreGState()
+  }
+
+  private func drawSubtitle(context: CGContext, visibleRect: NSRect) {
+    let snapshot = timeline.subtitle
+    guard snapshot.visible, snapshot.owner == "nativeText", !snapshot.lines.isEmpty else {
+      return
+    }
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.alignment = .center
+    paragraph.lineBreakMode = .byWordWrapping
+    let fontSize = CGFloat(snapshot.fontSize)
+    let attributes: [NSAttributedString.Key: Any] = [
+      .font: NSFont(name: snapshot.fontFamily, size: fontSize) ?? NSFont.systemFont(ofSize: fontSize),
+      .foregroundColor: NSColor(argb: snapshot.textColorArgb),
+      .paragraphStyle: paragraph,
+      .strokeColor: NSColor.black.withAlphaComponent(0.75),
+      .strokeWidth: -2.0,
+    ]
+    let text = NSAttributedString(
+      string: snapshot.lines.joined(separator: "\n"),
+      attributes: attributes
+    )
+    let horizontalInset = CGFloat(snapshot.horizontalInset)
+    // Subtitle must stay inside the visible video rect and clear of the
+    // bottom safe inset.
+    let bottomInset = max(CGFloat(snapshot.bottomInset), bounds.height - visibleRect.maxY)
+    let availableWidth = max(10, visibleRect.width - horizontalInset * 2)
+    let bounding = text.boundingRect(
+      with: NSSize(width: availableWidth, height: .greatestFiniteMagnitude),
+      options: [.usesLineFragmentOrigin, .usesFontLeading]
+    )
+    let origin = NSPoint(
+      x: visibleRect.minX + horizontalInset,
+      y: visibleRect.minY + bottomInset
+    )
+    _ = context
+    text.draw(
+      with: NSRect(
+        x: origin.x,
+        y: origin.y,
+        width: availableWidth,
+        height: ceil(bounding.height)
+      ),
+      options: [.usesLineFragmentOrigin, .usesFontLeading]
+    )
+  }
+
+  private func measure(_ text: String, fontSize: CGFloat) -> CGFloat {
+    if fontSize != cachedFontSize {
+      cachedFontSize = fontSize
+      cachedMeasurements.removeAll()
+    }
+    if let cached = cachedMeasurements[text] {
+      return cached
+    }
+    let attributes: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: fontSize, weight: .medium),
+    ]
+    let size = (text as NSString).size(withAttributes: attributes)
+    cachedMeasurements[text] = size.width
+    return size.width
+  }
+}
+
+extension NSColor {
+  /// Creates a color from a 32-bit ARGB value.
+  convenience init(argb: UInt32) {
+    let alpha = CGFloat((argb >> 24) & 0xFF) / 255.0
+    let red = CGFloat((argb >> 16) & 0xFF) / 255.0
+    let green = CGFloat((argb >> 8) & 0xFF) / 255.0
+    let blue = CGFloat(argb & 0xFF) / 255.0
+    self.init(srgbRed: red, green: green, blue: blue, alpha: alpha)
+  }
+}

@@ -28,6 +28,12 @@ public class MediaKitVideoPlugin: NSObject, FlutterPlugin {
       utils: utils
     )
     registrar.addMethodCallDelegate(instance, channel: channel)
+
+    #if canImport(FlutterMacOS)
+      // macOS-only native composition host. iOS keeps the existing texture
+      // output path unchanged.
+      CompositionPluginRegistration.register(with: registrar)
+    #endif
   }
 
   private let channel: FlutterMethodChannel

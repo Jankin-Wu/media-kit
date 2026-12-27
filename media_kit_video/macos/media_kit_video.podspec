@@ -34,7 +34,13 @@ Pod::Spec.new do |s|
     # Define paths to frameworks dir
     framework_search_paths_macosx = sprintf('$(PROJECT_DIR)/../Flutter/ephemeral/.symlinks/plugins/%s/macos/Frameworks/.symlinks/mpv/macos', mku.libs_package)
 
-    s.source_files        = 'media_kit_video/Sources/media_kit_video/plugin/**/*.swift', 'Headers/**/*.h'
+    s.source_files        = 'media_kit_video/Sources/media_kit_video/plugin/**/*.swift',
+                            'media_kit_video/Sources/media_kit_video/plugin/**/*.c',
+                            'media_kit_video/Sources/media_kit_video/plugin/**/*.h',
+                            'Headers/**/*.h'
+    # C compatibility bridge used by the native composition host must be
+    # visible to the pod's Swift sources as a public header.
+    s.public_header_files = 'media_kit_video/Sources/media_kit_video/plugin/composition/Compat/*.h'
     s.pod_target_xcconfig = {
       'DEFINES_MODULE'                      => 'YES',
       'GCC_WARN_INHIBIT_ALL_WARNINGS'       => 'YES',

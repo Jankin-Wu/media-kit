@@ -32,8 +32,23 @@ let packageDependencies: [Package.Dependency] = [
 let targetDependencies: [Target.Dependency] = [
     .product(name: "FlutterFramework", package: "FlutterFramework")
 ] + (hasLibs ? [
-    .product(name: "Mpv", package: "media_kit_libs_macos_video")
+    .product(name: "Mpv", package: "media_kit_libs_macos_video"),
+    .target(name: "MediaKitVideoMPVCompat")
 ] : [])
+
+let compatTarget: [Target] = hasLibs ? [
+    .target(
+        name: "MediaKitVideoMPVCompat",
+        dependencies: [
+            .product(name: "Mpv", package: "media_kit_libs_macos_video")
+        ],
+        path: "Sources/media_kit_video/plugin/composition/Compat",
+        publicHeadersPath: ".",
+        cSettings: [
+            .define("MEDIA_KIT_VIDEO_SPM_COMPAT")
+        ]
+    )
+] : []
 
 let package = Package(
     name: "media_kit_video",
@@ -44,13 +59,16 @@ let package = Package(
         .library(name: "media-kit-video", targets: ["media_kit_video"])
     ],
     dependencies: packageDependencies,
-    targets: [
+    targets: compatTarget + [
         .target(
             name: "media_kit_video",
             dependencies: targetDependencies,
             sources: hasLibs
                 ? ["plugin"]
                 : ["stub"],
+            exclude: hasLibs
+                ? ["plugin/composition/Compat"]
+                : [],
             resources: [
                 .process("PrivacyInfo.xcprivacy")
             ]

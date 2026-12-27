@@ -1,0 +1,1155 @@
+/// This file is a part of media_kit (https://github.com/media-kit/media-kit).
+///
+/// Copyright © 2021 & onwards, Hitesh Kumar Saini <saini123hitesh@gmail.com>.
+/// All rights reserved.
+/// Use of this source code is governed by MIT license that can be found in the LICENSE file.
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart';
+
+import 'package:media_kit_video/src/native_composition/composition_platform.dart';
+import 'package:media_kit_video/src/native_composition/composition_protocol.dart';
+import 'package:media_kit_video/src/video_controller/platform_video_controller.dart';
+import 'package:media_kit_video/src/video_controller/video_controller.dart';
+
+/// Whether the controller is currently backed by the native composition host
+/// or by the legacy texture path.
+enum NativeCompositionHost { native, texture }
+
+/// Synchronous video generation state exposed to views that drive media loads
+/// through [NativeCompositionController.beginMedia].
+abstract class CompositionVideoHost {
+  /// Increments once per [NativeCompositionController.beginMedia] call and
+  /// resets the timeline generation.
+  int get mediaGeneration;
+
+  /// Monotonic revision bumped whenever the color intent changes.
+  int get colorRevision;
+}
+
+int _hostIdCounter = 0;
+
+/// Allocates a process-unique, never-reused host identifier.
+String nextNativeCompositionHostId() => 'h${++_hostIdCounter}';
+
+/// Native composition facade over exactly one [VideoController].
+///
+/// Creation is synchronous: the controller allocates a stable [hostId],
+/// subscribes to the shared event stream, installs the Player release hook and
+/// then starts the asynchronous `prepare` handshake. The application-owned
+/// [Player] is never disposed here.
+///
+/// ```dart
+/// final composition = NativeCompositionController.create(
+///   player,
+///   options: const CompositionOptions(),
+/// );
+/// // Mount immediately; no native future needs to complete first.
+/// NativePlaybackView(controller: composition);
+/// ```
+class NativeCompositionController implements CompositionVideoHost {
+  NativeCompositionController._({
+    required Player player,
+    required CompositionOptions options,
+    required String hostId,
+    required CompositionCommands commands,
+    required Stream<Object?> events,
+    required Future<int> Function() handleProvider,
+    VideoController? videoController,
+  })  : _player = player,
+        _videoController = videoController ?? _createVideoController(player),
+        _options = options,
+        _hostId = hostId,
+        _commands = commands,
+        _handleProvider = handleProvider {
+    final host = _videoController.nativeHost;
+    if (host is NativeVideoHost && videoController == null) {
+      host.attachReadiness(_readyCompleter.future);
+    }
+    _eventSubscription = events.listen(
+      _handleEvent,
+      onError: (Object error, StackTrace stackTrace) {
+        _onEventStreamError(error);
+      },
+      onDone: _onEventStreamDone,
+    );
+    // Install the cleanup hook before starting the handshake so a Player
+    // disposal racing with initialization still releases the binding.
+    _player.platform?.release.add(dispose);
+    unawaited(_prepare());
+  }
+
+  /// Creates the single [VideoController] for [player], opting it into the
+  /// composition host instead of a second texture output.
+  static VideoController _createVideoController(Player player) {
+    final host = NativeVideoHost(player, const VideoControllerConfiguration());
+    return VideoController(player, nativeHost: host);
+  }
+
+  /// Creates a controller synchronously for [player].
+  ///
+  /// When [videoController] is provided it must be the video controller of
+  /// [player]; otherwise a new [VideoController] is created so the player has
+  /// exactly one video output.
+  factory NativeCompositionController.create(
+    Player player, {
+    CompositionOptions options = const CompositionOptions(),
+    VideoController? videoController,
+    CompositionCommands? commands,
+    CompositionEvents? events,
+  }) {
+    final hostId = nextNativeCompositionHostId();
+    final useNativeCommands =
+        commands ?? ChannelCompositionCommands(hostId: hostId);
+    final useNativeEvents = events ??
+        EventChannelCompositionEvents(
+          const EventChannel(kNativeCompositionEventsChannel),
+        );
+
+    return NativeCompositionController._(
+      player: player,
+      videoController: videoController,
+      options: options,
+      hostId: hostId,
+      commands: useNativeCommands,
+      events: useNativeEvents.stream,
+      handleProvider: () => player.platform?.handle ?? Future<int>.value(0),
+    );
+  }
+
+  final Player _player;
+  final VideoController _videoController;
+  final CompositionOptions _options;
+  final String _hostId;
+  final CompositionCommands _commands;
+  final Future<int> Function() _handleProvider;
+
+  /// The single [VideoController] owned by this composition host.
+  VideoController get videoController => _videoController;
+
+  /// Stable, never-reused identifier of this host.
+  String get hostId => _hostId;
+
+  /// Options this controller was created with.
+  CompositionOptions get options => _options;
+
+  /// The host that currently serves the Player's video output.
+  NativeCompositionHost get activeHost =>
+      _host == NativeCompositionHost.native && _nativeReady
+          ? NativeCompositionHost.native
+          : NativeCompositionHost.texture;
+
+  /// Whether the controller fell back to (or never left) the texture path.
+  bool get isTextureFallback => activeHost == NativeCompositionHost.texture;
+
+  final ValueNotifier<CompositionStatus> _status =
+      ValueNotifier<CompositionStatus>(
+    const CompositionStatus(state: NativeCompositionState.initializing),
+  );
+
+  /// Read-only listenable for the full latest status snapshot.
+  ValueListenable<CompositionStatus> get status => _status;
+
+  late final StreamSubscription<Object?> _eventSubscription;
+
+  /// Completes with the readiness handshake outcome (never on first frame).
+  Future<ReadyResult> get ready => _readyCompleter.future;
+  final Completer<ReadyResult> _readyCompleter = Completer<ReadyResult>();
+
+  bool _disposed = false;
+  bool _disposeStarted = false;
+  Future<void>? _disposeFuture;
+  bool _nativeReady = false;
+  bool _bindingConfirmed = false;
+
+  int _attemptCounter = 0;
+  int _currentAttempt = 0;
+  int _bindingId = 0;
+  int _outputEpoch = 0;
+  int _seq = 0;
+  int _displayedEventSeq = 0;
+  int _pendingResyncAttempts = 0;
+  Timer? _bindingPollTimer;
+  Timer? _bindingTimeoutTimer;
+
+  int _mediaGeneration = 0;
+  int _timelineGeneration = 0;
+  int _viewportRevision = 0;
+  int _colorRevision = 0;
+  int _subtitleRevision = 0;
+  int _optionsRevision = 0;
+  int _batchCounter = 0;
+
+  final Map<int, Completer<FirstFrameResult>> _firstFrameWaiters = {};
+  final Map<int, FirstFrameResult> _firstFrameResults = {};
+  final Set<int> _seenDanmakuIds = <int>{};
+  CompositionViewport? _pendingViewport;
+  CompositionClock? _lastClock;
+  int? _lastClockTimelineGeneration;
+
+  @override
+  int get mediaGeneration => _mediaGeneration;
+
+  @override
+  int get colorRevision => _colorRevision;
+
+  /// Current timeline generation (resets to zero on every new media).
+  int get timelineGeneration => _timelineGeneration;
+
+  /// Monotonically increasing command sequence number.
+  int get commandSeq => _seq;
+
+  /// Current capability report, derived from the latest status snapshot.
+  CompositionCapabilities get capabilities => _status.value.capabilities;
+
+  NativeCompositionHost _host = NativeCompositionHost.texture;
+
+  // ----------------------------------------------------------------
+  // Handshake
+  // ----------------------------------------------------------------
+
+  Future<void> _prepare() async {
+    final attempt = ++_attemptCounter;
+    _currentAttempt = attempt;
+
+    final supported = CompositionPlatformCapabilities.resolveSupport(
+      platformOverride: _options.platformSupportOverride,
+    );
+    if (!supported ||
+        _options.presentation == NativeCompositionPresentation.textureOnly) {
+      final reason = supported ? 'textureOnly' : 'unsupportedPlatform';
+      _completeReady(
+        ReadyResult(NativeCompositionReadyOutcome.textureReady, reason: reason),
+      );
+      _updateStatus(
+        state: NativeCompositionState.textureFallback,
+        requestedRenderer: _options.renderer.name,
+        activeHost: 'textureAdapter',
+        fallbackReason: reason,
+      );
+      _completeControllerGate();
+      return;
+    }
+
+    int handle;
+    try {
+      handle = await _handleProvider();
+    } catch (error) {
+      _completeReady(
+        ReadyResult(
+          NativeCompositionReadyOutcome.failed,
+          reason: 'handleUnavailable:'
+              '${classifyCompositionError(error).code.name}',
+        ),
+      );
+      _completeControllerGate();
+      return;
+    }
+
+    if (_disposed || attempt != _currentAttempt) {
+      _completeReady(
+        const ReadyResult(
+          NativeCompositionReadyOutcome.cancelled,
+          reason: 'superseded',
+        ),
+      );
+      return;
+    }
+
+    try {
+      final Object? response = await _commands.invoke(
+        'prepare',
+        CompositionEnvelope(
+          op: 'prepare',
+          hostId: _hostId,
+          seq: ++_seq,
+          payload: <String, Object?>{
+            'attemptId': attempt,
+            'handle': handle,
+            'options': _options.toWire(),
+          },
+        ).toWire(),
+      );
+
+      if (_disposed || attempt != _currentAttempt) {
+        _completeReady(
+          const ReadyResult(
+            NativeCompositionReadyOutcome.cancelled,
+            reason: 'superseded',
+          ),
+        );
+        return;
+      }
+
+      final map = response is Map ? response : const <Object?, Object?>{};
+      _bindingId = _asInt(map['bindingId']) ?? 0;
+      _outputEpoch = _asInt(map['outputEpoch']) ?? 0;
+      _host = NativeCompositionHost.native;
+      _bindingConfirmed = true;
+      _updateStatus(
+        requestedRenderer: _options.renderer.name,
+        activeHost: 'appKitView',
+        outputEpoch: _outputEpoch,
+      );
+
+      await _flushPendingViewport(attempt);
+
+      // The native context may have signalled readiness through the event
+      // stream while `prepare` was in flight. If not, poll until the binding
+      // is confirmed by the host. This also covers engines that don't deliver
+      // event-channel messages to listeners attached before the first
+      // subscription arrives.
+      if (!_nativeReady && !_disposed && attempt == _currentAttempt) {
+        _startBindingPoll(attempt);
+        _startBindingTimeout(attempt);
+      }
+    } catch (error) {
+      _finishPrepare(attempt, classifyCompositionError(error));
+    }
+  }
+
+  Future<void> _flushPendingViewport(int attempt) async {
+    final viewport = _pendingViewport;
+    if (viewport == null || _disposed || attempt != _currentAttempt) return;
+    _pendingViewport = null;
+    await _sendViewport(viewport);
+  }
+
+  void _startBindingPoll(int attempt) {
+    _cancelBindingTimers();
+    _bindingPollTimer = Timer.periodic(
+      kNativeCompositionBindingPollInterval,
+      (_) {
+        if (_disposed || attempt != _currentAttempt || _nativeReady) {
+          _cancelBindingTimers();
+          return;
+        }
+        unawaited(_pollSnapshot(attempt));
+      },
+    );
+  }
+
+  Future<void> _pollSnapshot(int attempt) async {
+    try {
+      final Object? snapshot = await _commands.invoke(
+        'snapshot',
+        CompositionEnvelope(
+          op: 'snapshot',
+          hostId: _hostId,
+          bindingId: _bindingId == 0 ? null : _bindingId,
+          outputEpoch: _outputEpoch == 0 ? null : _outputEpoch,
+          seq: ++_seq,
+        ).toWire(),
+      );
+      if (_disposed || attempt != _currentAttempt || _nativeReady) return;
+      final payload = _payloadOf(snapshot);
+      if (payload['nativeReady'] == true ||
+          payload['contextReady'] == true ||
+          payload['state'] == NativeCompositionState.nativeReady.name) {
+        _onContextReady(payload);
+      }
+    } catch (_) {
+      // Binding not installed yet; keep polling until the timeout fires.
+    }
+  }
+
+  void _startBindingTimeout(int attempt) {
+    _bindingTimeoutTimer = Timer(_options.bindingTimeout, () {
+      if (_disposed ||
+          attempt != _currentAttempt ||
+          _nativeReady ||
+          !_bindingConfirmed) {
+        return;
+      }
+      _cancelBindingTimers();
+      unawaited(_onBindingTimeout(attempt));
+    });
+  }
+
+  Future<void> _onBindingTimeout(int attempt) async {
+    if (_disposed || attempt != _currentAttempt) return;
+    // Cancel the pending native attempt and wait for the host to acknowledge
+    // `detached` before considering any texture fallback.
+    try {
+      await _commands.invoke(
+        'cancelPrepare',
+        CompositionEnvelope(
+          op: 'cancelPrepare',
+          hostId: _hostId,
+          bindingId: _bindingId,
+          outputEpoch: _outputEpoch,
+          seq: ++_seq,
+          payload: <String, Object?>{'attemptId': attempt},
+        ).toWire(),
+      );
+    } catch (_) {
+      // The host may already be gone; the timeout decision still stands.
+    }
+    if (_disposed || attempt != _currentAttempt) return;
+    _fallbackToTexture('bindingTimeout');
+  }
+
+  void _cancelBindingTimers() {
+    _bindingPollTimer?.cancel();
+    _bindingPollTimer = null;
+    _bindingTimeoutTimer?.cancel();
+    _bindingTimeoutTimer = null;
+  }
+
+  void _onContextReady(Map<String, Object?> payload) {
+    if (_nativeReady || _disposed) return;
+    _nativeReady = true;
+    _cancelBindingTimers();
+    final bindingId = _asInt(payload['bindingId']) ?? _bindingId;
+    final outputEpoch = _asInt(payload['outputEpoch']) ?? _outputEpoch;
+    if (bindingId != 0) _bindingId = bindingId;
+    if (outputEpoch != 0) _outputEpoch = outputEpoch;
+    final activeRenderer = payload['activeRenderer'] is String
+        ? payload['activeRenderer'] as String
+        : null;
+    _updateStatus(
+      state: NativeCompositionState.nativeReady,
+      nativeReady: true,
+      activeRenderer: activeRenderer,
+      activeHost: 'appKitView',
+      clearFallbackReason: true,
+      outputEpoch: _outputEpoch,
+    );
+    _completeReady(
+      ReadyResult(
+        NativeCompositionReadyOutcome.nativeReady,
+        bindingId: _bindingId,
+        outputEpoch: _outputEpoch,
+      ),
+    );
+    _completeControllerGate();
+  }
+
+  /// Ends the `prepare` step for [attempt], applying fallback when permitted.
+  void _finishPrepare(int attempt, CompositionException? error) {
+    if (_disposed || attempt != _currentAttempt) return;
+    if (_nativeReady) return;
+    final reason = error?.message ?? 'prepareFailed';
+    final canFallback = _options.allowTextureFallback &&
+        _options.presentation != NativeCompositionPresentation.nativePreferred;
+    if (canFallback) {
+      _fallbackToTexture(reason);
+      return;
+    }
+    _host = NativeCompositionHost.texture;
+    _updateStatus(
+      state: NativeCompositionState.unavailable,
+      nativeReady: false,
+      requestedRenderer: _options.renderer.name,
+      activeHost: 'none',
+      fallbackReason: reason,
+    );
+    _completeReady(
+      ReadyResult(NativeCompositionReadyOutcome.failed, reason: reason),
+    );
+    _failPendingFirstFrames(reason);
+    _completeControllerGate();
+  }
+
+  void _fallbackToTexture(String reason) {
+    if (_disposed) return;
+    _cancelBindingTimers();
+    final needsDetach = _bindingConfirmed || _nativeReady;
+    final bindingId = _bindingId;
+    _bindingConfirmed = false;
+    _nativeReady = false;
+    _host = NativeCompositionHost.texture;
+    _updateStatus(
+      state: NativeCompositionState.textureFallback,
+      nativeReady: false,
+      requestedRenderer: _options.renderer.name,
+      activeHost: 'textureAdapter',
+      fallbackReason: reason,
+    );
+    _completeReady(
+      ReadyResult(NativeCompositionReadyOutcome.textureReady, reason: reason),
+    );
+    _failPendingFirstFrames(reason);
+    if (needsDetach && bindingId != 0) {
+      unawaited(
+        _commands
+            .invoke(
+              'detach',
+              CompositionEnvelope(
+                op: 'detach',
+                hostId: _hostId,
+                bindingId: bindingId,
+                payload: <String, Object?>{'bindingId': bindingId},
+              ).toWire(),
+            )
+            .then<void>((_) {}, onError: (_) {}),
+      );
+    }
+    _completeControllerGate();
+  }
+
+  void _failPendingFirstFrames(String reason) {
+    final pending = List<Completer<FirstFrameResult>>.of(
+      _firstFrameWaiters.values,
+    );
+    _firstFrameWaiters.clear();
+    for (final waiter in pending) {
+      if (!waiter.isCompleted) {
+        waiter.complete(
+          FirstFrameResult(
+            outcome: NativeCompositionFirstFrameOutcome.failed,
+            reason: reason,
+          ),
+        );
+      }
+    }
+  }
+
+  void _completeReady(ReadyResult result) {
+    if (!_readyCompleter.isCompleted) {
+      _readyCompleter.complete(result);
+    }
+  }
+
+  /// Completes the legacy `VideoController`/`Player` initialization gate
+  /// exactly once.
+  void _completeControllerGate() {
+    final platform = _player.platform;
+    if (platform != null && !platform.videoControllerCompleter.isCompleted) {
+      platform.videoControllerCompleter.complete();
+    }
+  }
+
+  // ----------------------------------------------------------------
+  // Events
+  // ----------------------------------------------------------------
+
+  void _handleEvent(Object? raw) {
+    if (_disposed) return;
+    final envelope = CompositionEnvelope.tryFromWire(raw);
+    if (envelope == null) {
+      final map = raw is Map ? raw : const <Object?, Object?>{};
+      debugPrint(
+        'NativeCompositionController: dropped incompatible event '
+        '(v=${map['v']}) for host $_hostId',
+      );
+      return;
+    }
+    if (envelope.hostId.isNotEmpty && envelope.hostId != _hostId) return;
+
+    final eventSeq = envelope.eventSeq ?? 0;
+    if (eventSeq > 0) {
+      if (eventSeq > _displayedEventSeq + 1 && _pendingResyncAttempts < 3) {
+        _pendingResyncAttempts++;
+        unawaited(_requestSnapshot());
+        return;
+      }
+      if (eventSeq > _displayedEventSeq) _displayedEventSeq = eventSeq;
+      _updateStatus(lastEventSeq: _displayedEventSeq);
+    }
+
+    switch (envelope.op) {
+      case 'contextReady':
+      case 'ready':
+      case 'bindingReady':
+        _onContextReady(envelope.payload);
+      case 'textureReady':
+        _onTextureFallbackEvent(envelope);
+      case 'failed':
+      case 'error':
+        _onFailedEvent(envelope);
+      case 'firstFrame':
+        _onFirstFrameEvent(envelope);
+      case 'status':
+      case 'snapshot':
+        _onStatusEvent(envelope.payload);
+      case 'geometry':
+      case 'colorApplied':
+      case 'colorRejected':
+      case 'acceptedThroughUs':
+      case 'ack':
+      case 'detached':
+      default:
+        break;
+    }
+  }
+
+  Future<void> _requestSnapshot() async {
+    try {
+      final Object? snapshot = await _commands.invoke(
+        'snapshot',
+        CompositionEnvelope(
+          op: 'snapshot',
+          hostId: _hostId,
+          bindingId: _bindingId == 0 ? null : _bindingId,
+          outputEpoch: _outputEpoch == 0 ? null : _outputEpoch,
+          seq: ++_seq,
+        ).toWire(),
+      );
+      if (_disposed) return;
+      _onStatusEvent(_payloadOf(snapshot));
+    } catch (_) {
+      // Best effort; the next event or snapshot poll keeps state current.
+    }
+  }
+
+  void _onTextureFallbackEvent(CompositionEnvelope envelope) {
+    if (_nativeReady) return;
+    final reason = envelope.payload['reason'] is String
+        ? envelope.payload['reason'] as String
+        : 'nativeTexture';
+    _fallbackToTexture(reason);
+  }
+
+  void _onFailedEvent(CompositionEnvelope envelope) {
+    final reason = envelope.payload['reason'] is String
+        ? envelope.payload['reason'] as String
+        : 'nativeFailed';
+    if (!_nativeReady) {
+      _finishPrepare(
+        _currentAttempt,
+        CompositionException(
+          classifyCompositionError(reason).code,
+          reason,
+        ),
+      );
+      return;
+    }
+    _updateStatus(fallbackReason: reason);
+    _failPendingFirstFrames(reason);
+  }
+
+  void _onStatusEvent(Map<String, Object?> payload) {
+    final parsed = CompositionStatus.fromWire(payload);
+    final lastEventSeq = parsed.lastEventSeq ?? _displayedEventSeq;
+    if (lastEventSeq > _displayedEventSeq) _displayedEventSeq = lastEventSeq;
+    if (parsed.nativeReady && !_nativeReady) {
+      _onContextReady(payload);
+    }
+    _status.value = parsed.copyWith(
+      lastEventSeq: lastEventSeq,
+      mediaGen: parsed.mediaGen ?? _mediaGeneration,
+      timelineGen: parsed.timelineGen ?? _timelineGeneration,
+    );
+  }
+
+  void _onFirstFrameEvent(CompositionEnvelope envelope) {
+    final payload = envelope.payload;
+    final int mediaGen = envelope.mediaGen ?? _asInt(payload['mediaGen']) ?? 0;
+    if (mediaGen <= 0) return;
+    if (mediaGen != _mediaGeneration) {
+      // Late callbacks from an older generation are dropped.
+      return;
+    }
+    if (envelope.bindingId != null &&
+        _bindingId != 0 &&
+        envelope.bindingId != _bindingId) {
+      return;
+    }
+    if (envelope.outputEpoch != null &&
+        _outputEpoch != 0 &&
+        envelope.outputEpoch != _outputEpoch) {
+      return;
+    }
+    if (envelope.timelineGen != null &&
+        envelope.timelineGen != _timelineGeneration) {
+      return;
+    }
+
+    final outcome = FirstFrameResult(
+      outcome: NativeCompositionFirstFrameOutcome.submitted,
+      evidence: _decodeEnum(
+        NativeCompositionFrameEvidence.values,
+        payload['evidence'],
+        NativeCompositionFrameEvidence.submitted,
+      ),
+      renderer:
+          payload['renderer'] is String ? payload['renderer'] as String : null,
+      colorRevision: _asInt(payload['colorRevision']),
+      widthPx: _asInt(payload['widthPx']),
+      heightPx: _asInt(payload['heightPx']),
+    );
+    _resolveFirstFrame(mediaGen, outcome);
+  }
+
+  void _onEventStreamError(Object error) {
+    debugPrint(
+      'NativeCompositionController: event stream error for $_hostId: '
+      '${classifyCompositionError(error).code.name}',
+    );
+  }
+
+  void _onEventStreamDone() {
+    _cancelBindingTimers();
+    if (_disposed || _nativeReady || !_bindingConfirmed) return;
+    // No host responds on this engine's event stream. The binding timeout
+    // still owns the fallback decision.
+  }
+
+  // ----------------------------------------------------------------
+  // Command helpers
+  // ----------------------------------------------------------------
+
+  Map<String, Object?> _payloadOf(Object? raw) {
+    if (raw is CompositionEnvelope) return raw.payload;
+    if (raw is Map) {
+      final payload = raw['payload'];
+      if (payload is Map) return Map<String, Object?>.from(payload);
+      return Map<String, Object?>.from(raw);
+    }
+    return const <String, Object?>{};
+  }
+
+  NativeCompositionAck _classifyAck(Object? raw) {
+    if (raw is String) {
+      for (final value in NativeCompositionAck.values) {
+        if (value.name == raw) return value;
+      }
+      return _classifyAckError(raw);
+    }
+    if (raw is Map) {
+      final ack = raw['ack'];
+      if (ack is String) return _classifyAck(ack);
+      final reason = raw['reason'] ?? raw['error'];
+      if (reason != null) return _classifyAckError(reason.toString());
+      return raw['ok'] == true
+          ? NativeCompositionAck.accepted
+          : NativeCompositionAck.invalid;
+    }
+    if (raw == true) return NativeCompositionAck.accepted;
+    if (raw == false) return NativeCompositionAck.invalid;
+    return NativeCompositionAck.accepted;
+  }
+
+  NativeCompositionAck _classifyAckError(String message) {
+    final lower = message.toLowerCase();
+    if (lower.contains('busy')) return NativeCompositionAck.busy;
+    if (lower.contains('stale')) return NativeCompositionAck.stale;
+    if (lower.contains('invalid') ||
+        lower.contains('unsupported') ||
+        lower.contains('bad')) {
+      return NativeCompositionAck.invalid;
+    }
+    return NativeCompositionAck.stale;
+  }
+
+  Future<NativeCompositionAck> _sendCommand(
+    String op,
+    Map<String, Object?> payload, {
+    int? mediaGen,
+    int? timelineGen,
+  }) async {
+    if (_disposed) return NativeCompositionAck.stale;
+    if (_host != NativeCompositionHost.native || !_bindingConfirmed) {
+      return NativeCompositionAck.stale;
+    }
+    try {
+      final result = await _commands.invoke(
+        op,
+        CompositionEnvelope(
+          op: op,
+          hostId: _hostId,
+          bindingId: _bindingId,
+          outputEpoch: _outputEpoch,
+          mediaGen: mediaGen ?? _mediaGeneration,
+          timelineGen: timelineGen ?? _timelineGeneration,
+          seq: ++_seq,
+          payload: payload,
+        ).toWire(),
+      );
+      return _classifyAck(result);
+    } catch (error) {
+      final classified = classifyCompositionError(error);
+      switch (classified.code) {
+        case CompositionErrorCode.busy:
+          return NativeCompositionAck.busy;
+        case CompositionErrorCode.stale:
+          return NativeCompositionAck.stale;
+        case CompositionErrorCode.invalidArgument:
+        case CompositionErrorCode.unsupportedVersion:
+          return NativeCompositionAck.invalid;
+        case CompositionErrorCode.unavailable:
+        case CompositionErrorCode.failed:
+        case CompositionErrorCode.cancelled:
+          return NativeCompositionAck.invalid;
+      }
+    }
+  }
+
+  Future<NativeCompositionAck> _sendViewport(CompositionViewport viewport) {
+    return _sendCommand(
+      'viewport',
+      <String, Object?>{
+        'revision': _viewportRevision,
+        ...viewport.toWire(),
+      },
+    );
+  }
+
+  // ----------------------------------------------------------------
+  // Public API
+  // ----------------------------------------------------------------
+
+  /// Marks the start of a new media load and returns its media generation.
+  ///
+  /// Completes first-frame waiters of older generations with `superseded`,
+  /// clears danmaku state and resets the timeline generation to zero.
+  int beginMedia([int requestToken = 0]) {
+    final generation = ++_mediaGeneration;
+    _timelineGeneration = 0;
+    _lastClock = null;
+    _lastClockTimelineGeneration = null;
+    _seenDanmakuIds.clear();
+    _batchCounter = 0;
+
+    final pending = List<Completer<FirstFrameResult>>.of(
+      _firstFrameWaiters.values,
+    );
+    _firstFrameWaiters.clear();
+    for (final waiter in pending) {
+      if (!waiter.isCompleted) {
+        waiter.complete(
+          const FirstFrameResult(
+            outcome: NativeCompositionFirstFrameOutcome.superseded,
+          ),
+        );
+      }
+    }
+
+    _updateStatus(mediaGen: generation, timelineGen: 0);
+
+    unawaited(
+      _sendCommand(
+        'beginMedia',
+        <String, Object?>{
+          'mediaGen': generation,
+          'requestToken': requestToken,
+        },
+        mediaGen: generation,
+        timelineGen: 0,
+      ),
+    );
+    return generation;
+  }
+
+  /// Waits for the first committed frame of [mediaGeneration].
+  ///
+  /// The result is one-shot per generation and replays for later callers.
+  Future<FirstFrameResult> firstFrame(int mediaGeneration) {
+    final cached = _firstFrameResults[mediaGeneration];
+    if (cached != null) return Future<FirstFrameResult>.value(cached);
+    if (mediaGeneration < _mediaGeneration ||
+        _host == NativeCompositionHost.texture) {
+      return Future<FirstFrameResult>.value(
+        const FirstFrameResult(
+          outcome: NativeCompositionFirstFrameOutcome.superseded,
+        ),
+      );
+    }
+    final completer = _firstFrameWaiters.putIfAbsent(
+      mediaGeneration,
+      Completer<FirstFrameResult>.new,
+    );
+    return completer.future;
+  }
+
+  void _resolveFirstFrame(int mediaGen, FirstFrameResult result) {
+    if (_firstFrameResults.containsKey(mediaGen)) return;
+    _firstFrameResults[mediaGen] = result;
+    final waiter = _firstFrameWaiters.remove(mediaGen);
+    if (waiter != null && !waiter.isCompleted) waiter.complete(result);
+  }
+
+  /// Pushes layout and fit intent. Consecutive updates coalesce to the latest
+  /// value; the returned revision describes the final geometry.
+  int setViewport(CompositionViewport viewport) {
+    final revision = ++_viewportRevision;
+    if (_disposed) return revision;
+    if (_host == NativeCompositionHost.native && _bindingConfirmed) {
+      unawaited(_sendViewport(viewport));
+    } else {
+      _pendingViewport = viewport;
+    }
+    return revision;
+  }
+
+  /// Pushes a new color intent and returns the configuration revision.
+  ///
+  /// The native side reports the outcome for this revision asynchronously via
+  /// status updates (`colorRevision`).
+  int setColorIntent(ColorIntent intent) {
+    final revision = ++_colorRevision;
+    if (_disposed) return revision;
+    unawaited(
+      _sendCommand(
+        'color',
+        <String, Object?>{
+          'revision': revision,
+          ...intent.toWire(),
+        },
+      ),
+    );
+    return revision;
+  }
+
+  /// Pushes a complete subtitle snapshot. Empty [SubtitleSnapshot.lines]
+  /// clears the native layer immediately.
+  NativeCompositionAck setSubtitle(SubtitleSnapshot snapshot) {
+    final revision = ++_subtitleRevision;
+    unawaited(
+      _sendCommand(
+        'subtitle',
+        <String, Object?>{
+          'revision': revision,
+          ...snapshot.toWire(),
+        },
+      ),
+    );
+    return NativeCompositionAck.accepted;
+  }
+
+  /// Appends one danmaku batch.
+  ///
+  /// Duplicate item ids are dropped. Returns `invalid` for batches violating
+  /// the size limits and `stale` for out-of-order batch ids.
+  NativeCompositionAck appendDanmaku(DanmakuBatch batch) {
+    if (_disposed) return NativeCompositionAck.stale;
+    if (!batch.isValid) return NativeCompositionAck.invalid;
+    if (batch.batchId != 0 && batch.batchId <= _batchCounter) {
+      return NativeCompositionAck.stale;
+    }
+    final List<DanmakuItem> filtered = <DanmakuItem>[];
+    for (final item in batch.items) {
+      if (_seenDanmakuIds.add(item.id)) filtered.add(item);
+    }
+    if (batch.batchId > _batchCounter) _batchCounter = batch.batchId;
+    if (filtered.isEmpty) return NativeCompositionAck.accepted;
+    final filteredBatch = DanmakuBatch(
+      batchId: batch.batchId,
+      fromUs: batch.fromUs,
+      toUs: batch.toUs,
+      items: filtered,
+    );
+    unawaited(_sendCommand('danmaku', filteredBatch.toWire()));
+    return NativeCompositionAck.accepted;
+  }
+
+  /// Pushes the playback clock anchor. Coalesces with the previous anchor of
+  /// the same timeline generation.
+  NativeCompositionAck setClock(CompositionClock clock) {
+    if (_disposed) return NativeCompositionAck.stale;
+    if (!clock.rate.isFinite || clock.rate <= 0) {
+      return NativeCompositionAck.invalid;
+    }
+    if (_lastClockTimelineGeneration != _timelineGeneration) {
+      _lastClockTimelineGeneration = _timelineGeneration;
+      _lastClock = null;
+    }
+    if (_lastClock == clock) return NativeCompositionAck.accepted;
+    _lastClock = clock;
+    unawaited(_sendCommand('clock', clock.toWire()));
+    return NativeCompositionAck.accepted;
+  }
+
+  /// Updates native overlay options without rebuilding video.
+  NativeCompositionAck setOptions(CompositionOverlayOptions options) {
+    if (_disposed) return NativeCompositionAck.stale;
+    if (!options.area.isFinite ||
+        options.area <= 0 ||
+        !options.opacity.isFinite ||
+        options.opacity < 0 ||
+        !options.fontSize.isFinite ||
+        options.fontSize <= 0) {
+      return NativeCompositionAck.invalid;
+    }
+    final revision = ++_optionsRevision;
+    unawaited(
+      _sendCommand(
+        'options',
+        <String, Object?>{
+          'revision': revision,
+          ...options.toWire(),
+        },
+      ),
+    );
+    return NativeCompositionAck.accepted;
+  }
+
+  /// Resets the overlay timeline after a seek or track switch.
+  ///
+  /// Invalidates old cues without rebuilding the renderer.
+  NativeCompositionAck resetTimeline(
+    String reason, {
+    required int targetUs,
+  }) {
+    if (_disposed) return NativeCompositionAck.stale;
+    if (targetUs < 0) return NativeCompositionAck.invalid;
+    final generation = ++_timelineGeneration;
+    _lastClock = null;
+    _lastClockTimelineGeneration = generation;
+    _seenDanmakuIds.clear();
+    _updateStatus(timelineGen: generation);
+    unawaited(
+      _sendCommand(
+        'resetTimeline',
+        <String, Object?>{
+          'timelineGen': generation,
+          'reason': reason,
+          'targetUs': targetUs,
+        },
+        timelineGen: generation,
+      ),
+    );
+    return NativeCompositionAck.accepted;
+  }
+
+  /// Requests a full snapshot of the native status.
+  Future<CompositionStatus?> snapshot() async {
+    if (_disposed) return null;
+    try {
+      final Object? raw = await _commands.invoke(
+        'snapshot',
+        CompositionEnvelope(
+          op: 'snapshot',
+          hostId: _hostId,
+          bindingId: _bindingId == 0 ? null : _bindingId,
+          outputEpoch: _outputEpoch == 0 ? null : _outputEpoch,
+          seq: ++_seq,
+        ).toWire(),
+      );
+      _onStatusEvent(_payloadOf(raw));
+    } catch (_) {
+      // Return the last known status.
+    }
+    return _status.value;
+  }
+
+  /// Releases the native binding and output. Idempotent; never disposes the
+  /// application-owned [Player].
+  Future<void> dispose() {
+    _disposeFuture ??= _dispose();
+    return _disposeFuture!;
+  }
+
+  Future<void> _dispose() async {
+    if (_disposeStarted) return;
+    _disposeStarted = true;
+    _disposed = true;
+    _cancelBindingTimers();
+
+    for (final waiter in _firstFrameWaiters.values) {
+      if (!waiter.isCompleted) {
+        waiter.complete(
+          const FirstFrameResult(
+            outcome: NativeCompositionFirstFrameOutcome.cancelled,
+          ),
+        );
+      }
+    }
+    _firstFrameWaiters.clear();
+    if (!_readyCompleter.isCompleted) {
+      _readyCompleter.complete(
+        const ReadyResult(
+          NativeCompositionReadyOutcome.cancelled,
+          reason: 'disposed',
+        ),
+      );
+    }
+    _completeControllerGate();
+
+    try {
+      await _eventSubscription.cancel();
+    } catch (_) {}
+
+    if (_bindingConfirmed || _nativeReady) {
+      try {
+        await _commands.invoke(
+          'detach',
+          CompositionEnvelope(
+            op: 'detach',
+            hostId: _hostId,
+            bindingId: _bindingId,
+            outputEpoch: _outputEpoch,
+            seq: ++_seq,
+            payload: <String, Object?>{'bindingId': _bindingId},
+          ).toWire(),
+        );
+      } catch (_) {
+        // Shutdown drain is best effort; the Player is being destroyed.
+      }
+    }
+
+    _status.dispose();
+  }
+
+  void _updateStatus({
+    NativeCompositionState? state,
+    bool? nativeReady,
+    String? requestedRenderer,
+    String? activeRenderer,
+    String? activeHost,
+    String? graphics,
+    String? inputTransfer,
+    String? outputTransfer,
+    String? primaries,
+    String? surfaceFormat,
+    int? displayId,
+    double? headroom,
+    int? colorRevision,
+    String? overlayOwner,
+    String? fallbackReason,
+    bool clearFallbackReason = false,
+    CompositionCapabilities? capabilities,
+    int? lastEventSeq,
+    int? mediaGen,
+    int? timelineGen,
+    int? outputEpoch,
+  }) {
+    if (_disposed) return;
+    _status.value = _status.value.copyWith(
+      state: state,
+      nativeReady: nativeReady,
+      requestedRenderer: requestedRenderer,
+      activeRenderer: activeRenderer,
+      activeHost: activeHost,
+      graphics: graphics,
+      inputTransfer: inputTransfer,
+      outputTransfer: outputTransfer,
+      primaries: primaries,
+      surfaceFormat: surfaceFormat,
+      displayId: displayId,
+      headroom: headroom,
+      colorRevision: colorRevision,
+      overlayOwner: overlayOwner,
+      fallbackReason: fallbackReason,
+      clearFallbackReason: clearFallbackReason,
+      capabilities: capabilities,
+      lastEventSeq: lastEventSeq,
+      mediaGen: mediaGen,
+      timelineGen: timelineGen,
+      outputEpoch: outputEpoch,
+    );
+  }
+
+  static int? _asInt(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is num && raw == raw.roundToDouble()) return raw.toInt();
+    return null;
+  }
+
+  /// Test-only: forces the controller into the texture path as if native
+  /// setup had failed, without waiting for the binding timeout.
+  @visibleForTesting
+  void debugFallbackToTexture(String reason) => _fallbackToTexture(reason);
+}
+
+T _decodeEnum<T extends Enum>(List<T> values, Object? raw, T fallback) {
+  if (raw is String) {
+    for (final value in values) {
+      if (value.name == raw) return value;
+    }
+  }
+  return fallback;
+}
