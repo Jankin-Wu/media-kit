@@ -1039,12 +1039,15 @@ final class OutputSession {
     lock.unlock()
 
     // Drain: free the mpv render context on the layer's GL context and render
-    // queue so it can never race an in-flight render.
-    DispatchQueue.main.async { [weak self] in
-      let finish: () -> Void = { [weak self] in
+    // queue so it can never race an in-flight render. The drain keeps the
+    // session alive until every completion has run: callers drop the last
+    // strong reference (the registry removes the session) before calling
+    // `release`, and a deallocated session would never answer the detach.
+    DispatchQueue.main.async {
+      let finish: () -> Void = {
         DispatchQueue.main.async {
           viewRef?.overlayHost?.refresh()
-          self?.completeRelease()
+          self.completeRelease()
         }
       }
       guard let renderer = renderer else {
