@@ -108,6 +108,21 @@ final class OutputSession {
 
   // First frame
   private var firstFrameEmittedGen: Int64 = 0
+  /// Decoded video size observed after the current media generation began.
+  private(set) var mediaVideoSize: (width: Int, height: Int)?
+  /// Number of successful renders after the current generation's video was
+  /// observed. The first render of a generation can be the layer's clear/empty
+  /// draw; a frame is only committed once mpv has produced video and at least
+  /// one of those renders completed as a real frame.
+  private var successfulRendersForMediaGen: Int = 0
+  /// Latest values read from mpv on the main thread. mpv properties are never
+  /// read from the render or session queue: mpv's render path can hold the
+  /// core dispatch lock while a layer draw waits for it, and a property call
+  /// from that draw would deadlock the core thread.
+  private var cachedSourceTransfer: String?
+  private var cachedSourcePrimaries: String?
+  private(set) var mpvPropertyRevision: Int = 0
+  private var propertyRefreshScheduled = false
   private var renderDirty: Bool = true
   private var forceNextDraw: Bool = true
   private var masked: Bool = true
@@ -174,8 +189,9 @@ final class OutputSession {
       if self.state == .preparing { self.state = .awaitingView }
       self.lock.unlock()
       self.updateGeometryFromView()
+      self.cachedDrawableVisible = !view.isOccluded && view.bounds.width > 0 && view.bounds.height > 0
       view.setMasked(self.masked)
-      view.playbackLayer?.setNeedsDisplay()
+      view.playbackLayer?.requestRender()
     }
   }
 
@@ -203,38 +219,52 @@ final class OutputSession {
     pixelHeight: Int,
     screen: NSScreen?
   ) {
-    // NSScreen must be read on the main thread.
+    // NSScreen and every mpv property access must stay on the main thread:
+    // reading mpv properties from a background queue can deadlock the render
+    // path when it holds the core dispatch lock.
     let capability = screen.map { DisplayCapability.from(screen: $0, window: nil) }
     lock.lock()
     let previousCapability = displayCapability
     lock.unlock()
-    queue.async { [weak self] in
+    DispatchQueue.main.async { [weak self] in
       guard let self = self, !self.released else { return }
+      let capabilityChanged: Bool = {
+        guard let capability = capability else { return false }
+        let changed = capability.displayId != previousCapability.displayId ||
+          capability.hasEDR != previousCapability.hasEDR ||
+          abs(capability.maximumPotentialEDR - previousCapability.maximumPotentialEDR) > 0.0001
+        self.displayCapability = capability
+        return changed
+      }()
+      let geometryChanged = self.logicalWidth != logicalWidth ||
+        self.logicalHeight != logicalHeight ||
+        self.backingScale != scale ||
+        self.pixelWidth != pixelWidth ||
+        self.pixelHeight != pixelHeight
+      guard geometryChanged || capabilityChanged else { return }
       self.logicalWidth = logicalWidth
       self.logicalHeight = logicalHeight
       self.backingScale = scale
       self.pixelWidth = pixelWidth
       self.pixelHeight = pixelHeight
-      if let capability = capability {
-        let capabilityChanged = capability.displayId != previousCapability.displayId ||
-          capability.hasEDR != previousCapability.hasEDR ||
-          abs(capability.maximumPotentialEDR - previousCapability.maximumPotentialEDR) > 0.0001
-        self.displayCapability = capability
-        if capabilityChanged, self.state == .ready {
-          // Screen capability change: re-evaluate the color configuration.
-          self.applyColorForCurrentStateLocked(force: true)
-        }
+      if let view = self.view {
+        self.cachedDrawableVisible = !view.isOccluded && view.bounds.width > 0 && view.bounds.height > 0
+      }
+      if capabilityChanged, self.state == .ready {
+        // Screen capability change: re-evaluate the color configuration.
+        self.applyColorForCurrentStateLocked(force: true)
       }
       self.recomputeGeometryLocked()
       // Resize/restore must redraw even without a new video frame.
       self.forceNextDraw = true
-      DispatchQueue.main.async { [weak self] in
-        self?.view?.playbackLayer?.setNeedsDisplay()
-      }
+      self.view?.playbackLayer?.requestRender()
     }
   }
 
   private func updateGeometryFromView() {
+    if let view = view {
+      cachedDrawableVisible = !view.isOccluded && view.bounds.width > 0 && view.bounds.height > 0
+    }
     logicalWidth = Double(view?.bounds.width ?? 0)
     logicalHeight = Double(view?.bounds.height ?? 0)
     let scale = Double(view?.window?.backingScaleFactor ?? 1)
@@ -261,22 +291,78 @@ final class OutputSession {
       safeLeft: safeInsets.left
     )
     geometry = computed
-    if Thread.isMainThread {
-      overlayHost?.geometry = computed
-      overlayHost?.refresh()
-    } else {
-      DispatchQueue.main.async { [weak self] in
-        self?.overlayHost?.geometry = computed
-        self?.overlayHost?.refresh()
-      }
-    }
+    overlayHost?.geometry = computed
+    overlayHost?.refresh()
   }
 
   private func sourceAspectRatio() -> Double? {
-    guard let size = MpvBridge.videoParamsSize(mpvHandle), size.height > 0 else {
+    guard let size = mediaVideoSize, size.height > 0 else {
       return nil
     }
     return Double(size.width) / Double(size.height)
+  }
+
+  /// Reads mpv properties on the main thread and updates cached values.
+  /// Returns true when the cached video size or color metadata changed, in
+  /// which case the caller must re-evaluate color and schedule a redraw.
+  /// Must only be called from the main thread.
+  @discardableResult
+  private func refreshMpvPropertiesLocked() -> Bool {
+    let size = MpvBridge.videoParamsSize(mpvHandle)
+    let metadata = MpvBridge.videoColorMetadata(mpvHandle)
+    var sizeChanged = false
+    if let size = size, mediaVideoSize?.width != size.width || mediaVideoSize?.height != size.height {
+      mediaVideoSize = size
+      sizeChanged = true
+    }
+    var metadataChanged = false
+    if metadata.gamma != cachedSourceTransfer {
+      cachedSourceTransfer = metadata.gamma
+      metadataChanged = true
+    }
+    if metadata.primaries != cachedSourcePrimaries {
+      cachedSourcePrimaries = metadata.primaries
+      metadataChanged = true
+    }
+    if sizeChanged {
+      mpvPropertyRevision += 1
+      recomputeGeometryLocked()
+    }
+    if metadataChanged {
+      mpvPropertyRevision += 1
+      if colorRevision > 0 {
+        // The same color revision may already have been applied as SDR while
+        // the source metadata was still unknown; re-decide with the new
+        // metadata instead of treating the revision as satisfied.
+        applyColorForCurrentStateLocked(force: true)
+      }
+      lock.lock()
+      renderDirty = true
+      forceNextDraw = true
+      lock.unlock()
+      view?.playbackLayer?.requestRender()
+    }
+    return sizeChanged || metadataChanged
+  }
+
+  /// Coalesces main-thread property refreshes requested by the render path.
+  private func schedulePropertyRefresh() {
+    lock.lock()
+    if propertyRefreshScheduled || released {
+      lock.unlock()
+      return
+    }
+    propertyRefreshScheduled = true
+    lock.unlock()
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.lock.lock()
+      self.propertyRefreshScheduled = false
+      let released = self.released
+      self.lock.unlock()
+      if released { return }
+      self.refreshMpvPropertiesLocked()
+    }
   }
 
   // MARK: Commands
@@ -307,14 +393,15 @@ final class OutputSession {
     safeInsets = (safeTop, safeRight, safeBottom, safeLeft)
     geometryRevision += 1
     recomputeGeometryLocked()
-    // Tell mpv not to re-apply its own aspect fit when the caller overrides.
-    if let aspectOverride = aspectOverride {
-      _ = MpvBridge.setString(mpvHandle, "video-aspect-override", String(format: "%.6f", aspectOverride))
-    }
     forceNextDraw = true
     DispatchQueue.main.async { [weak self] in
-      self?.view?.playbackLayer?.setNeedsDisplay()
-      self?.overlayHost?.refresh()
+      guard let self = self, !self.released else { return }
+      // Tell mpv not to re-apply its own aspect fit when the caller overrides.
+      if let aspectOverride = aspectOverride {
+        _ = MpvBridge.setString(self.mpvHandle, "video-aspect-override", String(format: "%.6f", aspectOverride))
+      }
+      self.view?.playbackLayer?.requestRender()
+      self.overlayHost?.refresh()
     }
     return [
       "ack": "accepted",
@@ -348,16 +435,25 @@ final class OutputSession {
     self.mediaGen = mediaGen
     timelineGen = 0
     firstFrameEmittedGen = 0
+    mediaVideoSize = nil
+    successfulRendersForMediaGen = 0
     timeline.beginMedia()
     masked = true
     renderDirty = true
     forceNextDraw = true
-    let metadata = MpvBridge.videoColorMetadata(mpvHandle)
-    sourceColor = SourceColorMetadata(transfer: metadata.gamma, primaries: metadata.primaries)
+    // The new media's color metadata is published after the file loads; it is
+    // read on the main thread by refreshMpvPropertiesLocked and re-evaluated
+    // when the renderer first observes video.
+    cachedSourceTransfer = nil
+    cachedSourcePrimaries = nil
+    sourceColor = SourceColorMetadata(transfer: nil, primaries: nil)
+    if colorRevision > 0 {
+      appliedColorRevision = 0
+    }
     DispatchQueue.main.async { [weak self] in
       self?.view?.setMasked(true)
       self?.overlayHost?.refresh()
-      self?.view?.playbackLayer?.setNeedsDisplay()
+      self?.view?.playbackLayer?.requestRender()
     }
     return ["ack": "accepted"]
   }
@@ -371,6 +467,11 @@ final class OutputSession {
     }
     self.timelineGen = timelineGen
     timeline.reset(reason: reason, targetUs: targetUs, timelineGen: Int(timelineGen))
+    // The video output itself is independent of the timeline; keep it
+    // drawing after a seek/reset.
+    if view != nil {
+      requestRedraw(view?.playbackLayer)
+    }
     DispatchQueue.main.async { [weak self] in
       self?.overlayHost?.refresh()
     }
@@ -468,14 +569,8 @@ final class OutputSession {
     )
     let applied = applyColorForCurrentStateLocked(force: false)
     if applied {
-      lock.lock()
-      renderDirty = true
-      forceNextDraw = true
-      let v = view
-      lock.unlock()
-      DispatchQueue.main.async { [weak v] in
-        v?.playbackLayer?.setNeedsDisplay()
-      }
+      let layer = view?.playbackLayer
+      requestRedraw(layer)
       return ["ack": "accepted", "applied": true, "revision": revision]
     }
     return ["ack": "accepted", "applied": false, "revision": revision]
@@ -488,11 +583,9 @@ final class OutputSession {
     if !force, appliedColorRevision == colorRevision, colorRevision != 0 {
       return true
     }
-    let source: SourceColorMetadata
-    let metadata = MpvBridge.videoColorMetadata(mpvHandle)
-    source = SourceColorMetadata(
-      transfer: metadata.gamma ?? colorIntent.sourceTransfer,
-      primaries: metadata.primaries ?? colorIntent.sourcePrimaries
+    let source = SourceColorMetadata(
+      transfer: cachedSourceTransfer ?? colorIntent.sourceTransfer,
+      primaries: cachedSourcePrimaries ?? colorIntent.sourcePrimaries
     )
     sourceColor = source
     let config = DisplayColorPolicy.decide(
@@ -501,7 +594,14 @@ final class OutputSession {
       intent: colorIntent,
       hlgValidated: false
     )
-    let ok = DisplayColorPolicy.apply(config, to: mpvHandle)
+    // Setting mpv properties is a non-render libmpv call; always do it from
+    // the main thread so it can never deadlock the render path.
+    let ok: Bool
+    if Thread.isMainThread {
+      ok = DisplayColorPolicy.apply(config, to: mpvHandle)
+    } else {
+      ok = DispatchQueue.main.sync { DisplayColorPolicy.apply(config, to: mpvHandle) }
+    }
     if ok {
       appliedColorRevision = colorRevision
       outputTransfer = config.targetTransfer
@@ -511,11 +611,7 @@ final class OutputSession {
         let layer = self.view?.playbackLayer
         layer?.wantsEDR = config.edr
         layer?.colorSpaceLabel = DisplayColorPolicy.layerColorSpace(for: config.layerColorSpace)
-        self.lock.lock()
-        self.renderDirty = true
-        self.forceNextDraw = true
-        self.lock.unlock()
-        layer?.setNeedsDisplay()
+        self.requestRedraw(layer)
       }
       emit(event: "colorApplied", payload: [
         "revision": colorRevision,
@@ -591,11 +687,28 @@ final class OutputSession {
       return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
     }
 
-    if !renderDirty && !forceNextDraw && !renderer.hasFrameAvailable() {
-      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
+    // Even without a new mpv frame (paused or unchanged), keep drawing the
+    // previous frame: mpv redraws the last frame, whereas skipping would
+    // present an empty drawable and turn a paused picture black. The update
+    // query is still performed to keep mpv's frame state in sync.
+    if !renderDirty && !forceNextDraw {
+      _ = renderer.hasFrameAvailable()
     }
     renderDirty = false
     forceNextDraw = false
+
+    if colorRevision > 0 && appliedColorRevision != colorRevision && mediaVideoSize != nil {
+      if applyColorForCurrentStateLocked(force: false) {
+        renderDirty = true
+        forceNextDraw = true
+      }
+    }
+    // The render path never calls non-render libmpv APIs itself: property
+    // reads happen on the main thread. Ask for a refresh when metadata has
+    // not been observed yet so the next draw can apply color/geometry.
+    if mediaVideoSize == nil || cachedSourceTransfer == nil {
+      schedulePropertyRefresh()
+    }
 
     glClearColor(0, 0, 0, 1)
     glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
@@ -603,23 +716,56 @@ final class OutputSession {
       fbo: fbo,
       width: width,
       height: height,
-      flipY: true,
+      // The target is an IOSurface whose first scanline is the top row, so
+      // mpv must write with a top-left orientation (no extra Y flip).
+      flipY: false,
       depth: renderer.depthBits
     )
+    if status == MpvOpenGLRenderer.renderSkippedStatus {
+      renderDirty = true
+      forceNextDraw = true
+      scheduleRenderRetry()
+      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
+    }
     if status != 0 {
       renderDirty = true
-      return PlaybackGLLayer.DrawResult(rendered: false, skipped: false, contextChanged: contextChanged)
+      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
     }
     widthPx = width
     heightPx = height
-    maybeEmitFirstFrame()
+    if let size = mediaVideoSize, size.width > 0, size.height > 0 {
+      successfulRendersForMediaGen += 1
+      maybeEmitFirstFrame()
+    } else {
+      forceNextDraw = true
+    }
     return PlaybackGLLayer.DrawResult(rendered: true, skipped: false, contextChanged: contextChanged)
   }
 
+  /// Forces another layer draw after color or geometry changes without waiting
+  /// for a new video frame (for example while paused / before decoding starts).
+  private func requestRedraw(_ layer: PlaybackGLLayer?) {
+    lock.lock()
+    renderDirty = true
+    forceNextDraw = true
+    lock.unlock()
+    DispatchQueue.main.async { [weak layer] in
+      layer?.requestRender()
+    }
+  }
+
+  /// Last occlusion state observed on the main thread; the async layer draw
+  /// thread must not touch NSView properties.
+  private var cachedDrawableVisible: Bool = false
+
   private func rendererReadyForDrawing() -> Bool {
-    guard let view = view else { return false }
-    if view.isOccluded { return false }
-    return view.bounds.width > 0 && view.bounds.height > 0
+    if Thread.isMainThread {
+      guard let view = view else { return false }
+      let visible = !view.isOccluded && view.bounds.width > 0 && view.bounds.height > 0
+      cachedDrawableVisible = visible
+      return visible
+    }
+    return cachedDrawableVisible
   }
 
   enum RendererCreateResult: Equatable {
@@ -719,12 +865,20 @@ final class OutputSession {
   private func handleRendererUpdate() {
     lock.lock()
     renderDirty = true
-    let v = view
     lock.unlock()
-    let drawable = rendererReadyForDrawing()
-    DispatchQueue.main.async { [weak v] in
-      _ = drawable
-      v?.playbackLayer?.setNeedsDisplay()
+    view?.playbackLayer?.requestRender()
+  }
+
+  /// Retries a render that was skipped because the renderer was busy (its
+  /// render lock could not be taken), without blocking the render queue.
+  private func scheduleRenderRetry() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) { [weak self] in
+      guard let self = self else { return }
+      self.lock.lock()
+      let active = !self.released
+      self.lock.unlock()
+      guard active else { return }
+      self.view?.playbackLayer?.requestRender()
     }
   }
 
@@ -739,6 +893,8 @@ final class OutputSession {
     let gen = mediaGen
     guard gen > 0, firstFrameEmittedGen != gen else { return }
     guard view != nil, widthPx > 0, heightPx > 0 else { return }
+    guard let size = mediaVideoSize, size.width > 0, size.height > 0 else { return }
+    guard successfulRendersForMediaGen > 0 else { return }
     if colorRevision > 0 && appliedColorRevision != colorRevision {
       // Wait until the color configuration for this revision is applied.
       return
@@ -746,7 +902,7 @@ final class OutputSession {
     firstFrameEmittedGen = gen
     DispatchQueue.main.async { [weak self] in
       self?.view?.setMasked(false)
-      self?.view?.playbackLayer?.setNeedsDisplay()
+      self?.view?.playbackLayer?.requestRender()
     }
     emit(
       event: "firstFrame",
@@ -882,20 +1038,37 @@ final class OutputSession {
     viewId = nil
     lock.unlock()
 
-    // Drain: free the mpv render context on the layer's GL context. The layer
-    // draw callback is synchronous on the main thread, so run there.
+    // Drain: free the mpv render context on the layer's GL context and render
+    // queue so it can never race an in-flight render.
     DispatchQueue.main.async { [weak self] in
-      if let renderer = renderer {
-        renderer.onUpdate = nil
-        renderer.onRenderError = nil
-        if let context = context {
+      let finish: () -> Void = { [weak self] in
+        DispatchQueue.main.async {
+          viewRef?.overlayHost?.refresh()
+          self?.completeRelease()
+        }
+      }
+      guard let renderer = renderer else {
+        finish()
+        return
+      }
+      renderer.onUpdate = nil
+      renderer.onRenderError = nil
+      let destroy: () -> Void = {
+        if let context = context ?? viewRef?.playbackLayer?.context {
           CGLSetCurrentContext(context)
         }
         _ = renderer.destroy()
         CGLSetCurrentContext(nil)
       }
-      viewRef?.overlayHost?.refresh()
-      self?.completeRelease()
+      if let layer = viewRef?.playbackLayer {
+        layer.performOnRenderQueue {
+          destroy()
+          finish()
+        }
+      } else {
+        destroy()
+        finish()
+      }
     }
   }
 

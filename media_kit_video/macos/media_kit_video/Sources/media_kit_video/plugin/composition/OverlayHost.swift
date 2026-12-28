@@ -23,6 +23,7 @@ final class OverlayHost: NSView {
   private var displayTimer: Timer?
   private var cachedMeasurements: [String: CGFloat] = [:]
   private var cachedFontSize: CGFloat = 0
+  private var cachedFontFamily: String = ""
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -59,7 +60,11 @@ final class OverlayHost: NSView {
   }
 
   private func updateTimer() {
-    let shouldAnimate = !timeline.subtitle.lines.isEmpty
+    let hasVisibleDanmaku = timeline.hasVisibleDanmaku()
+    let hasSubtitle = timeline.subtitle.visible &&
+      timeline.subtitle.owner == "nativeText" &&
+      !timeline.subtitle.lines.isEmpty
+    let shouldAnimate = hasVisibleDanmaku || hasSubtitle
     if shouldAnimate, displayTimer == nil, window != nil {
       let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
         guard let self = self else { return }
@@ -111,16 +116,20 @@ final class OverlayHost: NSView {
       ),
       positionUs: positionUs
     ) { item, size in
-      measure(item.text, fontSize: size)
+      measure(item.text, family: options.fontFamily, fontSize: size)
     }
     guard !placements.isEmpty else { return }
+    let opacity = CGFloat(max(0, min(1, options.opacity)))
+    guard opacity > 0 else { return }
     context.saveGState()
     context.clip(to: visibleRect)
     for placement in placements {
       let color = NSColor(argb: placement.item.argb)
       let attributes: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: fontSize, weight: .medium),
+        .font: danmakuFont(family: options.fontFamily, size: fontSize),
         .foregroundColor: color,
+        .strokeColor: NSColor.black.withAlphaComponent(0.75 * opacity),
+        .strokeWidth: -2.0,
       ]
       let text = NSAttributedString(string: placement.item.text, attributes: attributes)
       // AppKit coordinates are bottom-left; the protocol is top-left.
@@ -128,6 +137,7 @@ final class OverlayHost: NSView {
         x: placement.x + visibleRect.minX,
         y: visibleRect.maxY - placement.y - placement.height
       )
+      context.setAlpha(opacity)
       text.draw(at: origin)
     }
     context.restoreGState()
@@ -178,16 +188,24 @@ final class OverlayHost: NSView {
     )
   }
 
-  private func measure(_ text: String, fontSize: CGFloat) -> CGFloat {
-    if fontSize != cachedFontSize {
+  private func danmakuFont(family: String, size: CGFloat) -> NSFont {
+    if !family.isEmpty, let font = NSFont(name: family, size: size) {
+      return font
+    }
+    return NSFont.systemFont(ofSize: size, weight: .medium)
+  }
+
+  private func measure(_ text: String, family: String, fontSize: CGFloat) -> CGFloat {
+    if fontSize != cachedFontSize || family != cachedFontFamily {
       cachedFontSize = fontSize
+      cachedFontFamily = family
       cachedMeasurements.removeAll()
     }
     if let cached = cachedMeasurements[text] {
       return cached
     }
     let attributes: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: fontSize, weight: .medium),
+      .font: danmakuFont(family: family, size: fontSize),
     ]
     let size = (text as NSString).size(withAttributes: attributes)
     cachedMeasurements[text] = size.width

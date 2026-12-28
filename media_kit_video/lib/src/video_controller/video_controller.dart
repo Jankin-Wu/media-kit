@@ -89,6 +89,8 @@ class VideoController {
       // It completes the [platform] future with a controller that does not
       // register a second native output, and it independently completes
       // [player.platform.videoControllerCompleter] once its handshake ends.
+      // Mark the host attached so Player.open/dispose await that handshake.
+      player.platform?.isVideoControllerAttached = true;
       platform.complete(nativeHost!);
       notifier.value = nativeHost;
       return;

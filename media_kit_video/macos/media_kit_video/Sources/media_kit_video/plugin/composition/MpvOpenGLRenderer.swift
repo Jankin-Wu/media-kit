@@ -41,8 +41,18 @@ final class MpvOpenGLRenderer {
   var onRenderError: ((_ status: Int32) -> Void)?
 
   private let lock = NSRecursiveLock()
-  private var updatePending = false
-  private var updateCallbackActive = false
+  /// True while the render context is being created (a blocking libmpv call
+  /// that must hold the core lock). Other entry points refuse to block.
+  private var creating = false
+  /// Atomic flags (see media_kit_video_flag_raise/clear) so the mpv update
+  /// callback never takes `lock`: mpv invokes the callback on its vo thread
+  /// from inside draw_frame(), while the layer's main-thread draw holds `lock`
+  /// across mpv_render_context_render(), which blocks until the vo thread
+  /// acknowledges the frame. Locking in the callback would deadlock the main
+  /// thread and freeze the app.
+  private var updatePending: Int32 = 0
+  /// Atomic teardown flag readable from the callback thread without `lock`.
+  private var callbackActive: Int32 = 0
   private var destroyed = false
   private var renderErrorReported = false
 
@@ -54,7 +64,11 @@ final class MpvOpenGLRenderer {
   /// current. `renderer` is "gpu-next", "gpu" or nil.
   func create(context: CGLContextObj, renderer: String?) -> CreateOutcome {
     lock.lock()
-    defer { lock.unlock() }
+    defer {
+      creating = false
+      lock.unlock()
+    }
+    creating = true
     if renderContext != nil, self.context == context {
       return .ok
     }
@@ -101,7 +115,7 @@ final class MpvOpenGLRenderer {
 
   private func installUpdateCallback(_ context: OpaquePointer) {
     let userdata = Unmanaged.passUnretained(self).toOpaque()
-    updateCallbackActive = true
+    _ = media_kit_video_flag_raise(&callbackActive)
     mpv_render_context_set_update_callback(
       context,
       { ctx in
@@ -114,34 +128,37 @@ final class MpvOpenGLRenderer {
     // Mark dirty once: mpv may have produced frames before the callback was
     // installed (paused first frame, resize redraw).
     DispatchQueue.main.async { [weak self] in
-      self?.onUpdate?()
+      self?.scheduleOnUpdateFromMain()
     }
   }
 
-  /// Called on mpv's callback thread. Must not block or render.
+  /// Called on mpv's callback thread. Must not block, lock, or render.
+  ///
+  /// mpv invokes the callback from `draw_frame()` on its vo thread while the
+  /// layer's main-thread draw may be holding `lock` inside
+  /// `mpv_render_context_render()`, which blocks until the vo thread
+  /// acknowledges the frame. Taking `lock` here deadlocks the main thread and
+  /// freezes the app. Only an atomic flag is touched before hopping to main.
   private func handleUpdate() {
-    lock.lock()
-    if destroyed {
-      lock.unlock()
+    if media_kit_video_flag_raise(&callbackActive) == 0 {
       return
     }
-    if updatePending {
-      lock.unlock()
+    if media_kit_video_flag_raise(&updatePending) == 0 {
       return
     }
-    updatePending = true
-    lock.unlock()
-
-    // Coalesce bursts: hop to the main queue, then notify the session.
     DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      self.lock.lock()
-      self.updatePending = false
-      let destroyed = self.destroyed
-      self.lock.unlock()
-      if destroyed { return }
-      self.onUpdate?()
+      self?.scheduleOnUpdateFromMain()
     }
+  }
+
+  /// Runs on the main queue: clears the pending flag and notifies the session
+  /// through `onUpdate` unless the renderer was torn down.
+  private func scheduleOnUpdateFromMain() {
+    lock.lock()
+    let cleared = media_kit_video_flag_clear(&updatePending) != 0
+    let active: Bool = cleared && destroyed == false
+    lock.unlock()
+    if active { onUpdate?() }
   }
 
   /// Renders the current frame into `fbo` (the layer's draw framebuffer).
@@ -149,7 +166,9 @@ final class MpvOpenGLRenderer {
   /// Returns the mpv render status (0 on success). The OpenGL context must be
   /// current in the calling thread.
   func render(fbo: GLuint, width: Int, height: Int, flipY: Bool, depth: Int32) -> Int32 {
-    lock.lock()
+    guard !creating, lock.try() else {
+      return MpvOpenGLRenderer.renderSkippedStatus
+    }
     defer { lock.unlock() }
     guard let renderContext = renderContext, !destroyed else {
       return -1
@@ -192,7 +211,7 @@ final class MpvOpenGLRenderer {
   /// minimized surfaces. The context must be current.
   @discardableResult
   func skipRendering() -> Int32 {
-    lock.lock()
+    guard !creating, lock.try() else { return 0 }
     defer { lock.unlock() }
     guard let renderContext = renderContext, !destroyed else {
       return -1
@@ -212,7 +231,7 @@ final class MpvOpenGLRenderer {
 
   /// Whether mpv has a frame available to render.
   func hasFrameAvailable() -> Bool {
-    lock.lock()
+    guard !creating, lock.try() else { return false }
     defer { lock.unlock() }
     guard let renderContext = renderContext, !destroyed else {
       return false
@@ -243,7 +262,7 @@ final class MpvOpenGLRenderer {
       return nil
     }
     destroyed = true
-    updateCallbackActive = false
+    _ = media_kit_video_flag_clear(&callbackActive)
     if let renderContext = renderContext {
       mpv_render_context_set_update_callback(renderContext, nil, nil)
       mpv_render_context_free(renderContext)
@@ -259,6 +278,10 @@ final class MpvOpenGLRenderer {
     defer { lock.unlock() }
     return destroyed
   }
+
+  /// Returned by [render] when the renderer is busy or being created; the
+  /// caller should redraw later instead of blocking the layer draw.
+  static let renderSkippedStatus: Int32 = Int32.min
 
   /// OpenGL function loader for libmpv.
   static func getProcAddress(

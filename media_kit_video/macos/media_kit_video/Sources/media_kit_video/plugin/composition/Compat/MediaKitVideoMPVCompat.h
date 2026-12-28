@@ -75,6 +75,17 @@ const char *media_kit_video_renderer_name(const char *renderer);
 /// Returns a stable string for an mpv error code (never NULL).
 const char *media_kit_video_error_string(int status);
 
+/// Lock-free flag helpers for the update-callback thread, which must never
+/// block on a mutex (see MpvOpenGLRenderer.handleUpdate). `flag` must be a
+/// 32-bit atomic storage initialised to 0.
+///
+/// Sets *flag to 1 and returns non-zero if it was previously 0; returns 0 if
+/// it was already 1.
+int media_kit_video_flag_raise(void *flag);
+/// Clears *flag to 0 and returns non-zero if it was previously 1; returns 0
+/// if it was already 0.
+int media_kit_video_flag_clear(void *flag);
+
 #ifdef __cplusplus
 }
 #endif

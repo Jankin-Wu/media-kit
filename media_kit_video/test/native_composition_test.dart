@@ -562,6 +562,48 @@ void main() {
       await controller.dispose();
     });
 
+    test('resetTimeline allows restarted danmaku batch ids and item ids', () async {
+      final commands = _FakeCommands();
+      final controller = NativeCompositionController.create(
+        _fakePlayer(),
+        options: _nativeOptions,
+        commands: commands,
+        events: _FakeEvents().asTransport(),
+      );
+      await Future<void>.delayed(Duration.zero);
+      commands.prepareCompleter.complete(<String, Object?>{
+        'bindingId': 1,
+        'outputEpoch': 1,
+      });
+      await Future<void>.delayed(Duration.zero);
+
+      const batch = DanmakuBatch(
+        batchId: 1,
+        fromUs: 0,
+        toUs: 5000000,
+        items: <DanmakuItem>[
+          DanmakuItem(id: 1, startUs: 0, text: 'a', argb: 0xFFFFFFFF),
+        ],
+      );
+      expect(controller.appendDanmaku(batch), NativeCompositionAck.accepted);
+      expect(controller.appendDanmaku(batch), NativeCompositionAck.stale);
+
+      expect(
+        controller.resetTimeline('seek', targetUs: 0),
+        NativeCompositionAck.accepted,
+      );
+      // After a seek the window source restarts batch ids from 1 and resends
+      // items from the new position, so both must be accepted again.
+      expect(controller.appendDanmaku(batch), NativeCompositionAck.accepted);
+      await Future<void>.delayed(Duration.zero);
+      final sent = commands.envelopesFor('danmaku');
+      expect(sent, hasLength(2));
+      final resentItems = (sent[1]['payload'] as Map)['items'] as List<Object?>;
+      expect(resentItems, hasLength(1));
+
+      await controller.dispose();
+    });
+
     test('dispose is idempotent and never disposes the Player', () async {
       final player = _fakePlayer();
       final controller = NativeCompositionController.create(
@@ -863,6 +905,53 @@ void main() {
       final begins = commands.envelopesFor('beginMedia');
       expect(begins, hasLength(1));
       expect((begins.single['payload'] as Map)['mediaGen'], 2);
+      await controller.dispose();
+    });
+  });
+
+  group('VideoController native host gate', () {
+    test('native host marks the player attached and completes the gate',
+        () async {
+      final platform = _FakePlatformPlayer();
+      final player = Player(platformPlayer: platform);
+
+      expect(platform.isVideoControllerAttached, isFalse);
+      expect(platform.videoControllerCompleter.isCompleted, isFalse);
+
+      final commands = _FakeCommands();
+      final events = _FakeEvents();
+      final controller = NativeCompositionController.create(
+        player,
+        options: _nativeOptions,
+        commands: commands,
+        events: events.asTransport(),
+      );
+
+      expect(platform.isVideoControllerAttached, isTrue);
+      final gate = platform.waitForVideoControllerInitializationIfAttached;
+      var gateCompleted = false;
+      unawaited(gate.then((_) => gateCompleted = true));
+      await Future<void>.delayed(Duration.zero);
+      expect(gateCompleted, isFalse);
+
+      commands.prepareCompleter.complete(<String, Object?>{
+        'bindingId': 6,
+        'outputEpoch': 1,
+      });
+      events.controller.add(<String, Object?>{
+        'v': 1,
+        'hostId': controller.hostId,
+        'bindingId': 6,
+        'outputEpoch': 1,
+        'eventSeq': 1,
+        'op': 'contextReady',
+        'payload': <String, Object?>{'activeRenderer': 'gpu-next'},
+      });
+      await controller.ready;
+      await Future<void>.delayed(Duration.zero);
+      expect(gateCompleted, isTrue);
+      expect(platform.videoControllerCompleter.isCompleted, isTrue);
+
       await controller.dispose();
     });
   });

@@ -153,10 +153,6 @@ final class OverlayTimeline {
   private(set) var droppedCount: Int = 0
   private var seenIds: Set<Int> = []
 
-  /// Active placements computed for the current frame.
-  private var activeScroll: [(item: DanmakuItem, x0: CGFloat, y: CGFloat, width: CGFloat)] = []
-  private var scrollLaneFreeAt: [Int: Int64] = [:]
-
   static let maxBatchItems = 128
 
   /// Sets or re-anchors the clock. Small drift is smoothed; larger drift
@@ -193,8 +189,6 @@ final class OverlayTimeline {
     timelineGeneration = timelineGen
     pending.removeAll()
     seenIds.removeAll()
-    activeScroll.removeAll()
-    scrollLaneFreeAt.removeAll()
     acceptedThroughUs = targetUs
     if let previous = clock {
       clock = ClockAnchor(
@@ -220,8 +214,6 @@ final class OverlayTimeline {
     timelineGeneration = 0
     pending.removeAll()
     seenIds.removeAll()
-    activeScroll.removeAll()
-    scrollLaneFreeAt.removeAll()
     acceptedThroughUs = -1
     subtitle = SubtitleSnapshot()
     clock = nil
@@ -249,7 +241,10 @@ final class OverlayTimeline {
       seenIds.insert(item.id)
       pending.append(item)
     }
-    pending.sort { $0.startUs < $1.startUs }
+    pending.sort {
+      if $0.startUs != $1.startUs { return $0.startUs < $1.startUs }
+      return $0.id < $1.id
+    }
     acceptedThroughUs = max(acceptedThroughUs, toUs)
     return acceptedThroughUs
   }
@@ -271,8 +266,27 @@ final class OverlayTimeline {
     self.options = options
   }
 
+  /// Whether any danmaku item can currently be on screen. Used to drive the
+  /// overlay display timer independently of subtitle presence.
+  func hasVisibleDanmaku(at hostTime: CFTimeInterval = ClockAnchor.now()) -> Bool {
+    guard options.opacity > 0 else { return false }
+    guard let clock = clock else { return false }
+    let positionUs = clock.position(at: hostTime)
+    let maxDuration = max(options.durationUs, options.staticDurationUs)
+    for item in pending {
+      if item.startUs > positionUs { break }
+      let endUs = item.startUs + maxDuration
+      if endUs >= positionUs { return true }
+    }
+    return false
+  }
+
   /// Computes active placements for the given visible rect and item width
   /// measurement. `measure` returns the rendered text width (logical points).
+  ///
+  /// Lane assignment is recomputed deterministically from the active item set
+  /// on every call, in start-time order, so an item keeps the same lane for
+  /// its whole lifetime and simultaneous items are spread across lanes.
   func activeDanmaku(
     visibleRect: CGRect,
     positionUs: Int64,
@@ -282,34 +296,56 @@ final class OverlayTimeline {
     let height = visibleRect.height
     guard width > 0, height > 0 else { return [] }
 
-    let lineHeight = CGFloat(options.fontSize) * 1.4
-    let laneCount = max(1, Int((height * CGFloat(options.area)) / lineHeight))
+    let fontSize = CGFloat(options.fontSize)
+    let lineHeight = fontSize * 1.6
+    guard lineHeight > 0 else { return [] }
+    let area = CGFloat(max(0, min(1, options.area)))
+    var laneCount = Int(floor(height * area / lineHeight))
+    // Keep one track clear at the bottom when the danmaku area covers the
+    // full height so subtitles stay readable (matches canvas_danmaku
+    // `safeArea`).
+    if area >= 1.0 - 0.0001 {
+      laneCount -= 1
+    }
+    guard laneCount > 0 else { return [] }
+
     let playDuration = Double(max(options.durationUs, 1))
     let staticDuration = Double(max(options.staticDurationUs, 1))
-
-    var placements: [DanmakuPlacement] = []
-    var scrollLaneCursor = 0
 
     // Drop pending entries that can no longer be shown.
     let horizon = positionUs - Int64(max(playDuration, staticDuration)) - 1_000_000
     pending.removeAll { $0.startUs < horizon }
 
+    var scrollLanes = [[ScrollLaneEntry]](repeating: [], count: laneCount)
+    var topOccupiedUntil = [Int64](repeating: Int64.min, count: laneCount)
+    var bottomOccupiedUntil = [Int64](repeating: Int64.min, count: laneCount)
+    var placements: [DanmakuPlacement] = []
+
     for item in pending where item.startUs <= positionUs {
       guard placements.count < maxVisible else { break }
-      if item.startUs + Int64(max(playDuration, staticDuration)) < positionUs {
-        continue
-      }
-      let textWidth = measure(item, CGFloat(options.fontSize))
       let durationUs: Double
       let elapsedUs: Double
       switch item.kind {
       case .scroll:
         durationUs = playDuration
         elapsedUs = Double(positionUs - item.startUs)
-        guard elapsedUs >= 0, elapsedUs < durationUs else { continue }
+      case .top, .bottom:
+        durationUs = staticDuration
+        elapsedUs = Double(positionUs - item.startUs)
+      }
+      guard elapsedUs >= 0, elapsedUs < durationUs else { continue }
+      let textWidth = measure(item, fontSize)
+      switch item.kind {
+      case .scroll:
         let progress = elapsedUs / durationUs
         let x = width - (width + textWidth) * CGFloat(progress)
-        let lane = nextFreeLane(laneCount: laneCount, startUs: item.startUs)
+        guard let lane = assignScrollLane(
+          lanes: &scrollLanes,
+          startUs: item.startUs,
+          durationUs: durationUs,
+          width: textWidth,
+          viewWidth: width
+        ) else { continue }
         placements.append(
           DanmakuPlacement(
             item: item,
@@ -320,20 +356,28 @@ final class OverlayTimeline {
             height: lineHeight
           )
         )
-        scrollLaneCursor += 1
-        _ = scrollLaneCursor
       case .top, .bottom:
-        durationUs = staticDuration
-        elapsedUs = Double(positionUs - item.startUs)
-        guard elapsedUs >= 0, elapsedUs < durationUs else { continue }
-        let lane = item.kind == .top ? placements.count % laneCount : laneCount - 1 - (placements.count % laneCount)
-        let y = visibleRect.minY + CGFloat(lane) * lineHeight
+        let lane: Int?
+        if item.kind == .top {
+          lane = allocateStaticLane(
+            &topOccupiedUntil,
+            startUs: item.startUs,
+            durationUs: staticDuration
+          )
+        } else {
+          lane = allocateStaticLaneReversed(
+            &bottomOccupiedUntil,
+            startUs: item.startUs,
+            durationUs: staticDuration
+          )
+        }
+        guard let lane = lane else { continue }
         placements.append(
           DanmakuPlacement(
             item: item,
             lane: lane,
             x: visibleRect.minX + (width - textWidth) / 2,
-            y: y,
+            y: visibleRect.minY + CGFloat(lane) * lineHeight,
             width: textWidth,
             height: lineHeight
           )
@@ -343,16 +387,85 @@ final class OverlayTimeline {
     return placements
   }
 
-  private func nextFreeLane(laneCount: Int, startUs: Int64) -> Int {
-    for lane in 0 ..< laneCount {
-      if let freeAt = scrollLaneFreeAt[lane], freeAt > startUs {
-        continue
+  private struct ScrollLaneEntry {
+    let startUs: Int64
+    let width: CGFloat
+    let durationUs: Double
+  }
+
+  private func assignScrollLane(
+    lanes: inout [[ScrollLaneEntry]],
+    startUs: Int64,
+    durationUs: Double,
+    width: CGFloat,
+    viewWidth: CGFloat
+  ) -> Int? {
+    for lane in 0 ..< lanes.count {
+      let free = lanes[lane].allSatisfy { existing in
+        scrollCanPlace(
+          existing: existing,
+          newStartUs: startUs,
+          newWidth: width,
+          viewWidth: viewWidth
+        )
       }
-      scrollLaneFreeAt[lane] = startUs + options.durationUs
+      if free {
+        lanes[lane].append(
+          ScrollLaneEntry(startUs: startUs, width: width, durationUs: durationUs)
+        )
+        return lane
+      }
+    }
+    return nil
+  }
+
+  /// Collision rule matching the Flutter overlay: the previous item's tail
+  /// must already be on screen when the new item starts, and a faster (wider)
+  /// new item must not catch up before the previous item exits.
+  private func scrollCanPlace(
+    existing: ScrollLaneEntry,
+    newStartUs: Int64,
+    newWidth: CGFloat,
+    viewWidth: CGFloat
+  ) -> Bool {
+    let elapsedUs = Double(newStartUs - existing.startUs)
+    if elapsedUs < 0 { return true }
+    let progress = min(1.0, max(0.0, elapsedUs / existing.durationUs))
+    let existingX = viewWidth - (viewWidth + existing.width) * CGFloat(progress)
+    let existingEnd = existingX + existing.width
+    if viewWidth - existingEnd < 0 { return false }
+    if existing.width < newWidth {
+      let remaining = 1.0 - progress
+      let allowed = Double(viewWidth / (viewWidth + newWidth))
+      if remaining > allowed { return false }
+    }
+    return true
+  }
+
+  private func allocateStaticLane(
+    _ occupiedUntil: inout [Int64],
+    startUs: Int64,
+    durationUs: Double
+  ) -> Int? {
+    let endUs = startUs + Int64(durationUs)
+    for lane in 0 ..< occupiedUntil.count where occupiedUntil[lane] <= startUs {
+      occupiedUntil[lane] = endUs
       return lane
     }
-    let lane = Int(startUs % Int64(max(laneCount, 1)))
-    scrollLaneFreeAt[lane] = startUs + options.durationUs
-    return lane
+    return nil
+  }
+
+  private func allocateStaticLaneReversed(
+    _ occupiedUntil: inout [Int64],
+    startUs: Int64,
+    durationUs: Double
+  ) -> Int? {
+    let endUs = startUs + Int64(durationUs)
+    for lane in stride(from: occupiedUntil.count - 1, through: 0, by: -1)
+    where occupiedUntil[lane] <= startUs {
+      occupiedUntil[lane] = endUs
+      return lane
+    }
+    return nil
   }
 }

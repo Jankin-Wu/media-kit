@@ -6,6 +6,7 @@
 
 #include "MediaKitVideoMPVCompat.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #ifndef MPV_MAKE_VERSION
@@ -30,6 +31,16 @@
 #else
 #define MEDIA_KIT_VIDEO_HAS_RENDERER_PARAM 0
 #endif
+
+int media_kit_video_flag_raise(void *flag) {
+  int expected = 0;
+  return atomic_compare_exchange_strong((_Atomic int *)flag, &expected, 1);
+}
+
+int media_kit_video_flag_clear(void *flag) {
+  int expected = 1;
+  return atomic_compare_exchange_strong((_Atomic int *)flag, &expected, 0);
+}
 
 int64_t media_kit_video_client_api_version(void) {
   return (int64_t)MPV_CLIENT_API_VERSION;

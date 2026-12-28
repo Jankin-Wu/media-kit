@@ -1195,6 +1195,7 @@ class NativeCompositionController implements CompositionVideoHost {
     _lastClock = null;
     _lastClockTimelineGeneration = generation;
     _seenDanmakuIds.clear();
+    _batchCounter = 0;
     _updateStatus(timelineGen: generation);
     final payload = <String, Object?>{
       'timelineGen': generation,

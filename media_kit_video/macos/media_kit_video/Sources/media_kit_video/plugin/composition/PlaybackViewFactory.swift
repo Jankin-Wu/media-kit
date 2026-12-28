@@ -136,7 +136,7 @@ final class PlaybackHostView: NSView {
       notifyGeometryChange()
       // Ensure the GL layer draws once attached so the render context can be
       // created even before any media is loaded.
-      playbackLayer?.setNeedsDisplay()
+      playbackLayer?.requestRender()
     } else {
       removeObservers()
     }
@@ -181,6 +181,7 @@ final class PlaybackHostView: NSView {
     let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
     let pixelWidth = Int((bounds.width * scale).rounded())
     let pixelHeight = Int((bounds.height * scale).rounded())
+    playbackLayer?.updateDrawable(pixelWidth: pixelWidth, pixelHeight: pixelHeight, scale: scale)
     registry?.viewGeometryChanged(
       hostId: hostId,
       viewId: viewId,
@@ -216,6 +217,6 @@ final class PlaybackHostView: NSView {
   /// Requests a redraw of the video layer on the main thread.
   @MainActor
   func requestDisplay() {
-    playbackLayer?.setNeedsDisplay()
+    playbackLayer?.requestRender()
   }
 }
