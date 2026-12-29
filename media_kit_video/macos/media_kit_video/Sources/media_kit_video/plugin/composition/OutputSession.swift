@@ -944,8 +944,8 @@ final class OutputSession {
       "appKitView": true,
       "openGL": true,
       "gpuNext": activeRenderer == "gpu-next",
-      "pq": outputTransfer == "pq",
-      "evidence": activeRenderer == "gpu-next" && outputTransfer == "pq" ? "validated" : "initialized",
+      "pq": outputTransfer == "pq" || outputTransfer == "linear",
+      "evidence": activeRenderer == "gpu-next" && (outputTransfer == "pq" || outputTransfer == "linear") ? "validated" : "initialized",
     ]
     var wire: [String: Any] = [
       "state": wireState(),
