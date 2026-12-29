@@ -40,9 +40,9 @@ final class PlaybackHostView: NSView {
   var hostId: String = ""
   weak var registry: CompositionRegistry?
 
-  /// Native video layer (float EDR `CAOpenGLLayer`). It must be the backing
-  /// layer of its own view: Core Animation only drives `CAOpenGLLayer` draws
-  /// for a layer backing a view.
+  /// Native video layer (IOSurface-backed `CALayer` hosting our OpenGL render
+  /// targets). Publishing IOSurfaces via `contents` keeps mouse-driven UI
+  /// commits and platform-view re-attachments from presenting blank surfaces.
   private(set) var playbackLayer: PlaybackGLLayer?
   /// View hosting `playbackLayer`.
   private var videoView: NSView?
@@ -52,9 +52,16 @@ final class PlaybackHostView: NSView {
   private var maskView: NSView?
 
   private var screenObserver: NSObjectProtocol?
-  private var backingObserver: NSKeyValueObservation?
+  private var occlusionObserver: NSObjectProtocol?
   private var resizeObserver: NSObjectProtocol?
   private var lastBoundsSize: CGSize = .zero
+  private weak var attachedWindow: NSWindow?
+  private var detachCleanupScheduled = false
+  private var lastNotifiedWidth: Double = -1
+  private var lastNotifiedHeight: Double = -1
+  private var lastNotifiedScale: Double = -1
+  private var lastNotifiedOccluded = false
+  private var lastNotifiedDisplayId: Int? = nil
 
   var isOccluded: Bool {
     guard let window = window else { return true }
@@ -78,21 +85,34 @@ final class PlaybackHostView: NSView {
     autoresizingMask = [.width, .height]
 
     let selection = PlaybackGLFormat.select()
-    let glLayer = PlaybackGLLayer(selection: selection) { [weak self] context, fbo, width, height in
-      guard let self = self else {
-        return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: false)
+    let glLayer = PlaybackGLLayer(
+      selection: selection,
+      drawHandler: { [weak self] context, fbo, width, height in
+        guard let self = self else {
+          return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: false)
+        }
+        return self.handleDraw(context: context, fbo: fbo, width: width, height: height)
+      },
+      canDrawHandler: { [weak self] in
+        guard let self = self else { return false }
+        return self.handleCanDraw()
       }
-      return self.handleDraw(context: context, fbo: fbo, width: width, height: height)
-    }
+    )
     let videoView = NSView(frame: bounds)
-    videoView.layer = glLayer
     videoView.wantsLayer = true
+    videoView.layer = glLayer
     videoView.autoresizingMask = [.width, .height]
     videoView.wantsBestResolutionOpenGLSurface = true
     videoView.wantsExtendedDynamicRangeOpenGLSurface = true
     addSubview(videoView)
     self.videoView = videoView
     playbackLayer = glLayer
+    let initialScale = NSScreen.main?.backingScaleFactor ?? 1.0
+    glLayer.updateDrawable(
+      pixelWidth: Int((bounds.width * initialScale).rounded()),
+      pixelHeight: Int((bounds.height * initialScale).rounded()),
+      scale: initialScale
+    )
 
     let overlay = OverlayHost(frame: bounds)
     overlay.autoresizingMask = [.width, .height]
@@ -139,13 +159,30 @@ final class PlaybackHostView: NSView {
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     if let window = window {
-      installObservers(window: window)
-      notifyGeometryChange()
-      // Ensure the GL layer draws once attached so the render context can be
-      // created even before any media is loaded.
-      playbackLayer?.requestRender()
+      // Flutter's platform-view presenter can transiently re-parent the
+      // container (`addSubview:` re-runs `_setWindow:` even when the NSWindow
+      // does not change). Re-attaching to the same window is a no-op here:
+      // rebuilding observers, re-reading display HDR info (SkyLight IPC) and
+      // forcing a render on every re-attachment stalls the main thread.
+      if attachedWindow !== window || screenObserver == nil || resizeObserver == nil {
+        attachedWindow = window
+        installObservers(window: window)
+        notifyGeometryChange(force: true)
+        playbackLayer?.requestRender()
+      }
     } else {
-      removeObservers()
+      // Only clean up when the view is still detached on the next main-queue
+      // turn; synchronous remove/add cycles never reach that point detached.
+      guard !detachCleanupScheduled else { return }
+      detachCleanupScheduled = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.detachCleanupScheduled = false
+        if self.window == nil {
+          self.attachedWindow = nil
+          self.removeObservers()
+        }
+      }
     }
   }
 
@@ -168,7 +205,14 @@ final class PlaybackHostView: NSView {
       object: window,
       queue: .main
     ) { [weak self] _ in
-      self?.notifyGeometryChange()
+      self?.notifyGeometryChange(force: true)
+    }
+    occlusionObserver = NotificationCenter.default.addObserver(
+      forName: NSWindow.didChangeOcclusionStateNotification,
+      object: window,
+      queue: .main
+    ) { [weak self] _ in
+      self?.notifyGeometryChange(force: true)
     }
   }
 
@@ -177,17 +221,36 @@ final class PlaybackHostView: NSView {
       NotificationCenter.default.removeObserver(screenObserver)
       self.screenObserver = nil
     }
+    if let occlusionObserver = occlusionObserver {
+      NotificationCenter.default.removeObserver(occlusionObserver)
+      self.occlusionObserver = nil
+    }
     if let resizeObserver = resizeObserver {
       NotificationCenter.default.removeObserver(resizeObserver)
       self.resizeObserver = nil
     }
-    backingObserver = nil
   }
 
-  private func notifyGeometryChange() {
+  private func notifyGeometryChange(force: Bool = false) {
     let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
     let pixelWidth = Int((bounds.width * scale).rounded())
     let pixelHeight = Int((bounds.height * scale).rounded())
+    let displayId = (window?.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue
+    let occluded = isOccluded
+    if !force,
+      lastNotifiedWidth == Double(bounds.width),
+      lastNotifiedHeight == Double(bounds.height),
+      lastNotifiedScale == Double(scale),
+      lastNotifiedOccluded == occluded,
+      lastNotifiedDisplayId == displayId
+    {
+      return
+    }
+    lastNotifiedWidth = Double(bounds.width)
+    lastNotifiedHeight = Double(bounds.height)
+    lastNotifiedScale = Double(scale)
+    lastNotifiedOccluded = occluded
+    lastNotifiedDisplayId = displayId
     playbackLayer?.updateDrawable(pixelWidth: pixelWidth, pixelHeight: pixelHeight, scale: scale)
     registry?.viewGeometryChanged(
       hostId: hostId,
@@ -201,7 +264,7 @@ final class PlaybackHostView: NSView {
     )
   }
 
-  /// Called by the layer while its context is current.
+  /// Called on the layer's render queue while its CGL context is current.
   private func handleDraw(
     context: CGLContextObj,
     fbo: GLuint,
@@ -219,6 +282,12 @@ final class PlaybackHostView: NSView {
       width: width,
       height: height
     )
+  }
+
+  /// Cheap pre-check that the session is still alive before rendering.
+  private func handleCanDraw() -> Bool {
+    guard let registry = registry else { return false }
+    return registry.viewCanDraw(hostId: hostId, viewId: viewId)
   }
 
   /// Requests a redraw of the video layer on the main thread.

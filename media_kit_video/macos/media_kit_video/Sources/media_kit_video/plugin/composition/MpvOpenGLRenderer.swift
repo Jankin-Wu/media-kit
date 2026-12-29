@@ -140,7 +140,10 @@ final class MpvOpenGLRenderer {
   /// acknowledges the frame. Taking `lock` here deadlocks the main thread and
   /// freezes the app. Only an atomic flag is touched before hopping to main.
   private func handleUpdate() {
-    if media_kit_video_flag_raise(&callbackActive) == 0 {
+    // `callbackActive` is raised once at install time and stays 1 until
+    // teardown; it must be read here, not raised (raising a 1 flag CAS-fails
+    // and would swallow every update callback).
+    if media_kit_video_flag_load(&callbackActive) == 0 {
       return
     }
     if media_kit_video_flag_raise(&updatePending) == 0 {
@@ -166,7 +169,12 @@ final class MpvOpenGLRenderer {
   /// Returns the mpv render status (0 on success). The OpenGL context must be
   /// current in the calling thread.
   func render(fbo: GLuint, width: Int, height: Int, flipY: Bool, depth: Int32) -> Int32 {
-    guard !creating, lock.try() else {
+    // Blocking briefly on the renderer lock is safe: all renders and context
+    // teardown are serialized on the layer's single `renderQueue`, and
+    // `scheduleOnUpdateFromMain` never holds this lock across `onUpdate`.
+    lock.lock()
+    guard !creating else {
+      lock.unlock()
       return MpvOpenGLRenderer.renderSkippedStatus
     }
     defer { lock.unlock() }

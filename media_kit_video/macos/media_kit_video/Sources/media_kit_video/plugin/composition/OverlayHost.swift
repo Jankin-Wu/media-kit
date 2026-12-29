@@ -70,14 +70,16 @@ final class OverlayHost: NSView {
   }
 
   private func updateTimer() {
-    let hasVisibleDanmaku = timeline.hasVisibleDanmaku()
-    let hasSubtitle = timeline.subtitle.visible &&
-      timeline.subtitle.owner == "nativeText" &&
-      !timeline.subtitle.lines.isEmpty
-    let shouldAnimate = hasVisibleDanmaku || hasSubtitle
+    // Subtitle text changes already push `refresh()`; only danmaku advances
+    // continuously between pushes. Avoid a permanent 60 Hz redraw loop for
+    // static subtitles.
+    let shouldAnimate = timeline.shouldAnimateDanmaku()
     if shouldAnimate, displayTimer == nil, window != nil {
       let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
         guard let self = self else { return }
+        if !self.timeline.shouldAnimateDanmaku() {
+          self.stopTimer()
+        }
         self.needsDisplay = true
       }
       RunLoop.main.add(timer, forMode: .common)

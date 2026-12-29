@@ -84,9 +84,29 @@ struct DisplayCapability {
     )
   }
 
+  private static let peakLuminanceCacheLock = NSLock()
+  private static var peakLuminanceCache: [Int: Int] = [:]
+
   /// Reads the HDR peak luminance of the display from CoreDisplay. Returns nil
   /// when the framework or the keys are unavailable (mpv `auto` is used).
+  /// Cached per display: CoreDisplay queries cross an IPC boundary and are
+  /// constant for a given display unit.
   private static func peakHDRLuminance(displayId: Int?) -> Int? {
+    guard let displayId = displayId, displayId > 0 else { return nil }
+    peakLuminanceCacheLock.lock()
+    if let cached = peakLuminanceCache[displayId] {
+      peakLuminanceCacheLock.unlock()
+      return cached
+    }
+    peakLuminanceCacheLock.unlock()
+    guard let result = queryPeakHDRLuminance(displayId: displayId) else { return nil }
+    peakLuminanceCacheLock.lock()
+    peakLuminanceCache[displayId] = result
+    peakLuminanceCacheLock.unlock()
+    return result
+  }
+
+  private static func queryPeakHDRLuminance(displayId: Int?) -> Int? {
     guard let displayId = displayId, displayId > 0,
       let handle = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY)
     else { return nil }

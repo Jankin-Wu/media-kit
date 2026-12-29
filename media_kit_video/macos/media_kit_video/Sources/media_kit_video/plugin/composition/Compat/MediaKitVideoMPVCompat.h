@@ -85,6 +85,8 @@ int media_kit_video_flag_raise(void *flag);
 /// Clears *flag to 0 and returns non-zero if it was previously 1; returns 0
 /// if it was already 0.
 int media_kit_video_flag_clear(void *flag);
+/// Atomically reads *flag without changing it.
+int media_kit_video_flag_load(void *flag);
 
 #ifdef __cplusplus
 }

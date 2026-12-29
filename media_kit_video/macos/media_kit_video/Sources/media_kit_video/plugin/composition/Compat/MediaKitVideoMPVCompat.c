@@ -42,6 +42,10 @@ int media_kit_video_flag_clear(void *flag) {
   return atomic_compare_exchange_strong((_Atomic int *)flag, &expected, 0);
 }
 
+int media_kit_video_flag_load(void *flag) {
+  return atomic_load((_Atomic int *)flag);
+}
+
 int64_t media_kit_video_client_api_version(void) {
   return (int64_t)MPV_CLIENT_API_VERSION;
 }

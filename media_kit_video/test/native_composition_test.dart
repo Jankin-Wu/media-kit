@@ -277,6 +277,18 @@ void main() {
       expect((sent.first['payload'] as Map)['revision'], 1);
       expect((sent.first['payload'] as Map)['fit'], 'contain');
 
+      final duplicateRevision = controller.setViewport(
+        const CompositionViewport(width: 1280, height: 720),
+      );
+      expect(duplicateRevision, 1);
+      final changedRevision = controller.setViewport(
+        const CompositionViewport(width: 1280, height: 800),
+      );
+      expect(changedRevision, 2);
+      expect(controller.setViewport(
+        const CompositionViewport(width: 1280, height: 720),
+      ), 3);
+
       await controller.dispose();
     });
 

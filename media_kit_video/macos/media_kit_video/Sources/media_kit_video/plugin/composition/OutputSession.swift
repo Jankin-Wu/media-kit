@@ -241,15 +241,20 @@ final class OutputSession {
         self.backingScale != scale ||
         self.pixelWidth != pixelWidth ||
         self.pixelHeight != pixelHeight
-      guard geometryChanged || capabilityChanged else { return }
+      let nextDrawableVisible: Bool = {
+        guard let view = self.view else { return false }
+        return !view.isOccluded && view.bounds.width > 0 && view.bounds.height > 0
+      }()
+      let visibilityChanged = self.cachedDrawableVisible != nextDrawableVisible
+      guard geometryChanged || capabilityChanged || visibilityChanged else {
+        return
+      }
       self.logicalWidth = logicalWidth
       self.logicalHeight = logicalHeight
       self.backingScale = scale
       self.pixelWidth = pixelWidth
       self.pixelHeight = pixelHeight
-      if let view = self.view {
-        self.cachedDrawableVisible = !view.isOccluded && view.bounds.width > 0 && view.bounds.height > 0
-      }
+      self.cachedDrawableVisible = nextDrawableVisible
       if capabilityChanged, self.state == .ready {
         // Screen capability change: re-evaluate the color configuration.
         self.applyColorForCurrentStateLocked(force: true)
@@ -377,23 +382,42 @@ final class OutputSession {
     safeBottom: Double,
     safeLeft: Double
   ) -> [String: Any] {
+    lock.lock()
     if revision <= viewportRevision {
+      lock.unlock()
       return ["ack": "stale"]
     }
     let fitValid = ["contain", "cover", "fill"].contains(fit)
     if !fitValid || !safeTop.isFinite || !safeRight.isFinite || !safeBottom.isFinite || !safeLeft.isFinite {
+      lock.unlock()
       return ["ack": "invalid"]
     }
     if let aspectOverride = aspectOverride, (!aspectOverride.isFinite || aspectOverride <= 0) {
+      lock.unlock()
       return ["ack": "invalid"]
     }
     viewportRevision = revision
+    let unchanged = self.viewportFit == fit &&
+      self.aspectOverride == aspectOverride &&
+      safeInsets.top == safeTop && safeInsets.right == safeRight &&
+      safeInsets.bottom == safeBottom && safeInsets.left == safeLeft
+    if unchanged {
+      // Acknowledge the newer revision without touching mpv properties or
+      // forcing a video redraw; layout and overlays already match this intent.
+      let reply: [String: Any] = [
+        "ack": "accepted",
+        "geometry": geometryWire(),
+      ]
+      lock.unlock()
+      return reply
+    }
     self.viewportFit = fit
     self.aspectOverride = aspectOverride
     safeInsets = (safeTop, safeRight, safeBottom, safeLeft)
     geometryRevision += 1
     recomputeGeometryLocked()
     forceNextDraw = true
+    lock.unlock()
     DispatchQueue.main.async { [weak self] in
       guard let self = self, !self.released else { return }
       // Tell mpv not to re-apply its own aspect fit when the caller overrides.
@@ -632,74 +656,78 @@ final class OutputSession {
 
   // MARK: Rendering
 
-  /// Called on the layer's draw callback while `context` is current.
-  func draw(context: CGLContextObj, fbo: GLuint, width: Int, height: Int) -> PlaybackGLLayer.DrawResult {
+  /// Whether the render queue should draw into a fresh IOSurface slot. Once
+  /// the session is released we never touch the mpv render context again.
+  func canDrawLayer() -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    guard !released else {
-      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: false)
+    return !released
+  }
+
+  /// Renders one video frame into `fbo` on the layer's `renderQueue` (with
+  /// `context` current) and returns whether a valid surface was produced.
+  ///
+  /// `session.lock` is released around `mpv_render_context_render` so main
+  /// thread work (mpv update callbacks, view attach/geometry events) never
+  /// blocks behind a GPU/vo-thread render. Context and renderer teardown are
+  /// serialized on the same `renderQueue`, so the local `renderer` reference
+  /// stays valid throughout the render.
+  func draw(context: CGLContextObj, fbo: GLuint, width: Int, height: Int) -> PlaybackGLLayer.DrawResult {
+    let skipped = { contextChanged in
+      PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
     }
 
-    // The drawable is a Core Animation OpenGL framebuffer; clear it first so
-    // a skipped draw (no frame yet, busy, occluded) presents black instead of
-    // undefined drawable contents.
-    glClearColor(0, 0, 0, 1)
-    glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
+    lock.lock()
+    guard !released else {
+      lock.unlock()
+      return skipped(false)
+    }
 
     var contextChanged = false
     if renderer == nil {
-      // First draw: create the render context on this (layer) context.
+      // First draw: create the mpv render context on our persistent CGL context.
       let created = createRendererWithFallback(context: context)
       switch created {
       case .created:
         contextChanged = true
-        // No frame yet; the layer will be redrawn when mpv signals an update.
-        return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
       case .failed, .unavailable:
-        return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: false)
+        lock.unlock()
+        return skipped(false)
       }
     }
     guard let renderer = renderer else {
-      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: false)
+      lock.unlock()
+      return skipped(false)
     }
 
-    // Controlled rebuild when the system switches the layer to a different
-    // context: never keep using an mpv render context bound to the old one.
     if let boundContext = renderer.context, boundContext != context {
+      // Controlled rebuild only if the CGL context itself was ever replaced.
       _ = renderer.destroy()
       self.renderer = nil
       let recreated = createRendererWithFallback(context: context)
-      if recreated != .created {
-        return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: true)
+      guard recreated == .created, let newRenderer = self.renderer else {
+        lock.unlock()
+        return skipped(true)
       }
-      contextChanged = true
-      guard let newRenderer = self.renderer else {
-        return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: true)
-      }
-      _ = newRenderer.skipRendering()
-      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
+      lock.unlock()
+      let redrawStatus = newRenderer.render(fbo: fbo, width: width, height: height, flipY: false, depth: 0)
+      return PlaybackGLLayer.DrawResult(rendered: redrawStatus == 0, skipped: redrawStatus != 0, contextChanged: true)
     }
 
-    let drawableVisible = rendererReadyForDrawing()
-    let zeroSized = width <= 0 || height <= 0
-    if zeroSized || !drawableVisible {
-      // Consume pending frames without rendering; keep a forced redraw armed
-      // for when visibility/size returns.
+    if width <= 0 || height <= 0 || !rendererReadyForDrawing() {
       if renderDirty {
         _ = renderer.skipRendering()
         renderDirty = false
       }
       forceNextDraw = true
-      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
+      lock.unlock()
+      return skipped(contextChanged)
     }
 
-    // Even without a new mpv frame (paused or unchanged), keep drawing the
-    // previous frame: mpv redraws the last frame, whereas skipping would
-    // present an empty drawable and turn a paused picture black. The update
-    // query is still performed to keep mpv's frame state in sync.
-    if !renderDirty && !forceNextDraw {
-      _ = renderer.hasFrameAvailable()
-    }
+    // Even without a new mpv frame, redraw mpv's current frame into this pool
+    // slot (each IOSurface slot is a distinct surface, so the slot we publish
+    // must contain complete pixels) and service mpv's render dispatch queue.
+    _ = renderer.hasFrameAvailable()
     renderDirty = false
     forceNextDraw = false
 
@@ -709,10 +737,10 @@ final class OutputSession {
         forceNextDraw = true
       }
     }
-    // The render path never calls non-render libmpv APIs itself: property
-    // reads happen on the main thread. Ask for a refresh when metadata has
-    // not been observed yet so the next draw can apply color/geometry.
-    if mediaVideoSize == nil || cachedSourceTransfer == nil {
+    let needPropertyRefresh = mediaVideoSize == nil || cachedSourceTransfer == nil
+    lock.unlock()
+
+    if needPropertyRefresh {
       schedulePropertyRefresh()
     }
 
@@ -720,20 +748,24 @@ final class OutputSession {
       fbo: fbo,
       width: width,
       height: height,
-      // The drawable is a standard OpenGL framebuffer (origin at the
-      // bottom-left), so mpv must flip the Y axis.
-      flipY: true,
-      depth: renderer.depthBits
+      // The target is an IOSurface-backed FBO published directly as CALayer
+      // contents; row 0 is the top of the layer, so no Y flip is applied.
+      flipY: false,
+      depth: 0
     )
+
+    lock.lock()
+    defer { lock.unlock() }
+    guard !released else { return skipped(contextChanged) }
     if status == MpvOpenGLRenderer.renderSkippedStatus {
       renderDirty = true
       forceNextDraw = true
       scheduleRenderRetry()
-      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
+      return skipped(contextChanged)
     }
     if status != 0 {
       renderDirty = true
-      return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: contextChanged)
+      return skipped(contextChanged)
     }
     widthPx = width
     heightPx = height
@@ -869,8 +901,9 @@ final class OutputSession {
   private func handleRendererUpdate() {
     lock.lock()
     renderDirty = true
+    let layer = view?.playbackLayer
     lock.unlock()
-    view?.playbackLayer?.requestRender()
+    layer?.requestRender()
   }
 
   /// Retries a render that was skipped because the renderer was busy (its

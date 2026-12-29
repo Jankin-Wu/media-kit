@@ -193,6 +193,15 @@ final class CompositionRegistry: NSObject, FlutterStreamHandler {
     return session.draw(context: context, fbo: fbo, width: width, height: height)
   }
 
+  func viewCanDraw(hostId: String, viewId: Int64) -> Bool {
+    stateLock.lock()
+    let session = sessions[hostId]
+    let currentView = views[hostId]
+    stateLock.unlock()
+    guard currentView?.viewId == viewId else { return false }
+    return session?.canDrawLayer() ?? true
+  }
+
   // MARK: Commands
 
   private func handleCommand(

@@ -229,6 +229,7 @@ class NativeCompositionController implements CompositionVideoHost {
   final Map<int, FirstFrameResult> _firstFrameResults = {};
   final Set<int> _seenDanmakuIds = <int>{};
   CompositionViewport? _pendingViewport;
+  CompositionViewport? _lastRequestedViewport;
   CompositionClock? _lastClock;
   int? _lastClockTimelineGeneration;
 
@@ -1062,8 +1063,10 @@ class NativeCompositionController implements CompositionVideoHost {
   /// Pushes layout and fit intent. Consecutive updates coalesce to the latest
   /// value; the returned revision describes the final geometry.
   int setViewport(CompositionViewport viewport) {
+    if (_disposed) return _viewportRevision;
+    if (viewport == _lastRequestedViewport) return _viewportRevision;
+    _lastRequestedViewport = viewport;
     final revision = ++_viewportRevision;
-    if (_disposed) return revision;
     if (_host == NativeCompositionHost.native && _bindingConfirmed) {
       unawaited(_sendViewport(viewport));
     } else {
