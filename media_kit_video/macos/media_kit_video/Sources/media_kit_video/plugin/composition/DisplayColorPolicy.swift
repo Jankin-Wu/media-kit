@@ -225,10 +225,11 @@ enum DisplayColorPolicy {
     // the next configuration.
     if configuration.edr {
       // HDR: keep PQ output and let macOS map it into the display's EDR
-      // headroom. `target-peak` is the display's HDR peak; tone mapping
-      // matches IINA's defaults (`auto`, `default` parameter).
+      // headroom. The source is already PQ and the output is PQ, so no tone
+      // mapping should occur; `clip` preserves the signal (mpv 0.42's `auto`
+      // tone maps down to `target-peak`, dimming the image vs IINA).
       _ = MpvBridge.setString(mpv, "target-peak", configuration.targetPeak ?? "auto")
-      _ = MpvBridge.setString(mpv, "tone-mapping", "auto")
+      _ = MpvBridge.setString(mpv, "tone-mapping", "clip")
       _ = MpvBridge.setString(mpv, "tone-mapping-param", "default")
     } else {
       _ = MpvBridge.setString(mpv, "tone-mapping", "auto")
