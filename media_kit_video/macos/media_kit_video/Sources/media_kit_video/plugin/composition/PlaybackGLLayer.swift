@@ -1,13 +1,7 @@
 import AppKit
-import CoreVideo
 import OpenGL.GL
 import OpenGL.GL3
 import QuartzCore
-
-#if SWIFT_PACKAGE
-  import Mpv
-  import MediaKitVideoMPVCompat
-#endif
 
 /// Selects the OpenGL pixel format used by the native playback layer.
 ///
@@ -104,24 +98,22 @@ enum PlaybackGLFormat {
   }
 }
 
-/// `CALayer` presenting the single native video output.
+/// `CAOpenGLLayer` presenting the single native video output.
+///
+/// The layer follows IINA's `ViewLayer`: Core Animation provides the OpenGL
+/// drawable, the layer's `colorspace` describes the rendered frames (for HDR
+/// output the source PQ color space, e.g. ITU-R 2100 PQ) and the EDR flags let
+/// the system color-match and tone-map those frames into the display's EDR
+/// headroom. The drawable is a standard OpenGL framebuffer (origin at the
+/// bottom-left), so mpv renders with the Y axis flipped.
 ///
 /// Core Animation may copy the layer (`init(layer:)`); the copy must share the
 /// same render state and must never create another OpenGL context or mpv
 /// render context.
-///
-/// The video is rendered off-screen by OpenGL into a pool of half-float
-/// (`RGhA`) IOSurfaces owned by this layer and presented through `contents`.
-/// A plain `CALayer` is used instead of `CAOpenGLLayer` because the Flutter
-/// macOS engine re-orders the platform-view container and tracking view on
-/// every Flutter frame, which detaches and re-attaches the host view; a
-/// `CAOpenGLLayer` loses its drawable on every re-attach and shows its
-/// background color until the next drawable cycle completes. An IOSurface in
-/// `contents` is unaffected by view re-ordering.
-final class PlaybackGLLayer: CALayer {
-  /// Draw callback invoked on the layer's render queue with the layer's CGL
-  /// context current. It receives the target framebuffer binding and its
-  /// pixel size and returns whether a frame was rendered.
+final class PlaybackGLLayer: CAOpenGLLayer {
+  /// Draw callback invoked with the drawable's CGL context current. It
+  /// receives the target framebuffer binding and its pixel size and returns
+  /// whether a frame was rendered.
   typealias DrawHandler = (_ context: CGLContextObj, _ fbo: GLuint, _ width: Int, _ height: Int) -> DrawResult
 
   struct DrawResult {
@@ -132,38 +124,21 @@ final class PlaybackGLLayer: CALayer {
     let contextChanged: Bool
   }
 
-  private struct SurfaceTarget {
-    let pixelBuffer: CVPixelBuffer
-    let surface: IOSurfaceRef
-    let texture: GLuint
-    let renderBuffer: GLuint
-    let frameBuffer: GLuint
-    let width: Int
-    let height: Int
-  }
-
   private let selection: PlaybackGLFormat.Selection
   private(set) var pixelFormat: CGLPixelFormatObj?
   private(set) var context: CGLContextObj?
   private var drawHandler: DrawHandler?
-  private var drawCount: Int = 0
 
   private let renderQueue = DispatchQueue(
     label: "com.alexmercerind.media_kit_video.composition.surface"
   )
   private let renderStateLock = NSLock()
+  /// Serializes `display()` calls: Core Animation may drive a display on the
+  /// main thread while the render queue requests one.
+  private let displayLock = NSRecursiveLock()
   private var renderScheduled = false
   private var renderRequested = false
-  private var disposed = false
-  private var drawableWidth: Int = 0
-  private var drawableHeight: Int = 0
-  private var drawableColorSpace: CGColorSpace =
-    CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-
-  // Render-queue owned state.
-  private var targets: [SurfaceTarget] = []
-  private var targetIndex = 0
-  private var targetsColorSpace: CGColorSpace?
+  private var drawCount: Int = 0
 
   /// Number of frames presented so far (diagnostics).
   var draws: Int {
@@ -177,13 +152,11 @@ final class PlaybackGLLayer: CALayer {
     didSet { applyDynamicRange() }
   }
 
-  /// Layer color space label used for PQ / P3 output.
+  /// Layer color space used for the rendered frames (`itur_2100_PQ`,
+  /// `displayP3_PQ` or `sRGB`).
   var colorSpaceLabel: CGColorSpace? {
     didSet {
-      let resolved = colorSpaceLabel ?? PlaybackGLLayer.defaultColorSpace
-      renderStateLock.lock()
-      drawableColorSpace = resolved
-      renderStateLock.unlock()
+      colorspace = colorSpaceLabel ?? PlaybackGLLayer.defaultColorSpace
     }
   }
 
@@ -201,6 +174,8 @@ final class PlaybackGLLayer: CALayer {
     needsDisplayOnBoundsChange = false
     contentsGravity = .resize
     contentsFormat = .RGBA16Float
+    isAsynchronous = false
+    colorspace = PlaybackGLLayer.defaultColorSpace
     if let pixelFormat = selection.pixelFormat {
       var created: CGLContextObj?
       let err = CGLCreateContext(pixelFormat, nil, &created)
@@ -219,13 +194,7 @@ final class PlaybackGLLayer: CALayer {
       context = previous.context
       drawHandler = previous.drawHandler
       drawCount = previous.drawCount
-      previous.renderStateLock.lock()
-      drawableWidth = previous.drawableWidth
-      drawableHeight = previous.drawableHeight
-      drawableColorSpace = previous.drawableColorSpace
-      let previousWantsEDR = previous.wantsEDR
-      previous.renderStateLock.unlock()
-      wantsEDR = previousWantsEDR
+      wantsEDR = previous.wantsEDR
     } else {
       selection = PlaybackGLFormat.Selection(
         pixelFormat: nil,
@@ -234,10 +203,6 @@ final class PlaybackGLLayer: CALayer {
         colorBits: 0,
         isFloat: false
       )
-      if let source = layer as? CALayer {
-        drawableWidth = Int((source.bounds.width * source.contentsScale).rounded())
-        drawableHeight = Int((source.bounds.height * source.contentsScale).rounded())
-      }
     }
     super.init(layer: layer)
     autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
@@ -246,6 +211,12 @@ final class PlaybackGLLayer: CALayer {
     needsDisplayOnBoundsChange = false
     contentsGravity = .resize
     contentsFormat = .RGBA16Float
+    isAsynchronous = false
+    if let previous = layer as? PlaybackGLLayer {
+      colorspace = previous.colorspace
+    } else {
+      colorspace = PlaybackGLLayer.defaultColorSpace
+    }
     applyDynamicRange()
   }
 
@@ -259,6 +230,7 @@ final class PlaybackGLLayer: CALayer {
     )
     super.init(coder: coder)
     contentsFormat = .RGBA16Float
+    colorspace = PlaybackGLLayer.defaultColorSpace
     applyDynamicRange()
   }
 
@@ -281,26 +253,90 @@ final class PlaybackGLLayer: CALayer {
     }
   }
 
-  /// Updates the pixel dimensions of the surfaces rendered into this layer.
-  /// Must be called on the main thread.
+  // MARK: - CAOpenGLLayer
+
+  /// The layer owns its pixel format and context for its whole lifetime;
+  /// Core Animation must not release them.
+  override func copyCGLPixelFormat(forDisplayMask mask: UInt32) -> CGLPixelFormatObj {
+    if let pixelFormat = pixelFormat { return pixelFormat }
+    return super.copyCGLPixelFormat(forDisplayMask: mask)
+  }
+
+  override func copyCGLContext(forPixelFormat pf: CGLPixelFormatObj) -> CGLContextObj {
+    if let context = context { return context }
+    var created: CGLContextObj?
+    if CGLCreateContext(pf, nil, &created) == kCGLNoError, let created = created {
+      context = created
+      return created
+    }
+    return super.copyCGLContext(forPixelFormat: pf)
+  }
+
+  override func releaseCGLPixelFormat(_ pf: CGLPixelFormatObj) {}
+
+  override func releaseCGLContext(_ ctx: CGLContextObj) {}
+
+  override func canDraw(
+    inCGLContext ctx: CGLContextObj,
+    pixelFormat pf: CGLPixelFormatObj,
+    forLayerTime t: CFTimeInterval,
+    displayTime ts: UnsafePointer<CVTimeStamp>?
+  ) -> Bool {
+    return drawHandler != nil
+  }
+
+  override func draw(
+    inCGLContext ctx: CGLContextObj,
+    pixelFormat pf: CGLPixelFormatObj,
+    forLayerTime t: CFTimeInterval,
+    displayTime ts: UnsafePointer<CVTimeStamp>?
+  ) {
+    guard let handler = drawHandler else { return }
+    var fbo: GLint = 0
+    glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &fbo)
+    var dims: [GLint] = [0, 0, 0, 0]
+    glGetIntegerv(GLenum(GL_VIEWPORT), &dims)
+    let width = Int(dims[2])
+    let height = Int(dims[3])
+    guard width > 0, height > 0 else { return }
+    let result = handler(ctx, GLuint(max(fbo, 0)), width, height)
+    if result.rendered && !result.skipped {
+      glFlush()
+      renderStateLock.lock()
+      drawCount += 1
+      renderStateLock.unlock()
+    }
+  }
+
+  /// Forces a display cycle; called on the render queue inside an explicit
+  /// transaction (Core Animation allows drawing off the main thread).
+  override func display() {
+    displayLock.lock()
+    defer { displayLock.unlock() }
+    if Thread.isMainThread {
+      super.display()
+    } else {
+      CATransaction.begin()
+      super.display()
+      CATransaction.commit()
+    }
+    CATransaction.flush()
+  }
+
+  /// Updates the drawable scale to the window's backing scale. Must be called
+  /// on the main thread.
   func updateDrawable(pixelWidth: Int, pixelHeight: Int, scale: CGFloat) {
-    renderStateLock.lock()
-    drawableWidth = max(pixelWidth, 0)
-    drawableHeight = max(pixelHeight, 0)
-    renderStateLock.unlock()
+    _ = pixelWidth
+    _ = pixelHeight
     if contentsScale != scale {
       contentsScale = scale
     }
   }
 
-  /// Requests a render on the layer's render queue. Calls are coalesced: at
-  /// most one render task is scheduled at a time.
+  /// Requests a display on the layer's render queue. Calls are coalesced: at
+  /// most one display task is scheduled at a time.
   func requestRender() {
     renderStateLock.lock()
-    if disposed {
-      renderStateLock.unlock()
-      return
-    }
     if renderScheduled {
       renderRequested = true
       renderStateLock.unlock()
@@ -324,194 +360,18 @@ final class PlaybackGLLayer: CALayer {
   private func drainRenderRequests() {
     while true {
       renderStateLock.lock()
-      if disposed {
-        renderScheduled = false
-        renderRequested = false
-        renderStateLock.unlock()
-        return
-      }
       renderRequested = false
       renderStateLock.unlock()
 
-      renderOnce()
+      display()
 
       renderStateLock.lock()
-      if !renderRequested || disposed {
+      if !renderRequested {
         renderScheduled = false
         renderStateLock.unlock()
         return
       }
       renderStateLock.unlock()
-    }
-  }
-
-  private func renderOnce() {
-    guard let context = context else { return }
-    renderStateLock.lock()
-    let width = drawableWidth
-    let height = drawableHeight
-    let colorSpace = drawableColorSpace
-    let handler = drawHandler
-    renderStateLock.unlock()
-    guard width > 0, height > 0, let handler = handler else { return }
-
-    CGLSetCurrentContext(context)
-    defer { CGLSetCurrentContext(nil) }
-
-    if targets.isEmpty || targets[0].width != width || targets[0].height != height
-      || targetsColorSpace != colorSpace
-    {
-      recreateTargets(width: width, height: height, colorSpace: colorSpace, context: context)
-    }
-    guard !targets.isEmpty else { return }
-    let target = targets[targetIndex % targets.count]
-    targetIndex = (targetIndex + 1) % targets.count
-
-    glBindFramebuffer(GLenum(GL_FRAMEBUFFER), target.frameBuffer)
-    glViewport(0, 0, GLsizei(target.width), GLsizei(target.height))
-    let result = handler(context, target.frameBuffer, target.width, target.height)
-    if result.rendered && !result.skipped {
-      glFlush()
-      renderStateLock.lock()
-      drawCount += 1
-      renderStateLock.unlock()
-      present(target: target)
-    }
-    glBindFramebuffer(GLenum(GL_FRAMEBUFFER), 0)
-  }
-
-  private func recreateTargets(
-    width: Int,
-    height: Int,
-    colorSpace: CGColorSpace,
-    context: CGLContextObj
-  ) {
-    destroyTargets()
-    targetsColorSpace = colorSpace
-    var surfaceProperties: [CFString: Any] = [:]
-    if let propertyList = colorSpace.copyPropertyList() {
-      surfaceProperties[kIOSurfaceColorSpace] = propertyList
-    }
-    let attributes: [CFString: Any] = [
-      kCVPixelBufferIOSurfacePropertiesKey: surfaceProperties as CFDictionary,
-      kCVPixelBufferMetalCompatibilityKey: true,
-      kCVPixelBufferOpenGLCompatibilityKey: true,
-    ]
-    for _ in 0 ..< 3 {
-      var pixelBuffer: CVPixelBuffer?
-      let status = CVPixelBufferCreate(
-        kCFAllocatorDefault,
-        width,
-        height,
-        kCVPixelFormatType_64RGBAHalf,
-        attributes as CFDictionary,
-        &pixelBuffer
-      )
-      guard status == kCVReturnSuccess, let pixelBuffer = pixelBuffer,
-        let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue()
-      else {
-        break
-      }
-
-      var texture: GLuint = 0
-      glGenTextures(1, &texture)
-      glBindTexture(GLenum(GL_TEXTURE_RECTANGLE), texture)
-      glTexParameteri(GLenum(GL_TEXTURE_RECTANGLE), GLenum(GL_TEXTURE_MIN_FILTER), GL_LINEAR)
-      glTexParameteri(GLenum(GL_TEXTURE_RECTANGLE), GLenum(GL_TEXTURE_MAG_FILTER), GL_LINEAR)
-      let texErr = CGLTexImageIOSurface2D(
-        context,
-        GLenum(GL_TEXTURE_RECTANGLE),
-        GLenum(GL_RGBA16F),
-        GLsizei(width),
-        GLsizei(height),
-        GLenum(GL_RGBA),
-        GLenum(GL_HALF_FLOAT),
-        surface,
-        0
-      )
-      glBindTexture(GLenum(GL_TEXTURE_RECTANGLE), 0)
-      if texErr != kCGLNoError {
-        var unusedTexture = texture
-        glDeleteTextures(1, &unusedTexture)
-        break
-      }
-
-      var renderBuffer: GLuint = 0
-      glGenRenderbuffers(1, &renderBuffer)
-      glBindRenderbuffer(GLenum(GL_RENDERBUFFER), renderBuffer)
-      glRenderbufferStorage(
-        GLenum(GL_RENDERBUFFER),
-        GLenum(GL_DEPTH24_STENCIL8),
-        GLsizei(width),
-        GLsizei(height)
-      )
-      glBindRenderbuffer(GLenum(GL_RENDERBUFFER), 0)
-
-      var frameBuffer: GLuint = 0
-      glGenFramebuffers(1, &frameBuffer)
-      glBindFramebuffer(GLenum(GL_FRAMEBUFFER), frameBuffer)
-      glFramebufferTexture2D(
-        GLenum(GL_FRAMEBUFFER),
-        GLenum(GL_COLOR_ATTACHMENT0),
-        GLenum(GL_TEXTURE_RECTANGLE),
-        texture,
-        0
-      )
-      glFramebufferRenderbuffer(
-        GLenum(GL_FRAMEBUFFER),
-        GLenum(GL_DEPTH_STENCIL_ATTACHMENT),
-        GLenum(GL_RENDERBUFFER),
-        renderBuffer
-      )
-      let complete =
-        glCheckFramebufferStatus(GLenum(GL_FRAMEBUFFER)) == GLenum(GL_FRAMEBUFFER_COMPLETE)
-      glBindFramebuffer(GLenum(GL_FRAMEBUFFER), 0)
-      if !complete {
-        var unusedFrameBuffer = frameBuffer
-        var unusedRenderBuffer = renderBuffer
-        var unusedTexture = texture
-        glDeleteFramebuffers(1, &unusedFrameBuffer)
-        glDeleteRenderbuffers(1, &unusedRenderBuffer)
-        glDeleteTextures(1, &unusedTexture)
-        break
-      }
-      targets.append(
-        SurfaceTarget(
-          pixelBuffer: pixelBuffer,
-          surface: surface,
-          texture: texture,
-          renderBuffer: renderBuffer,
-          frameBuffer: frameBuffer,
-          width: width,
-          height: height
-        )
-      )
-    }
-    targetIndex = 0
-  }
-
-  private func destroyTargets() {
-    for target in targets {
-      var frameBuffer = target.frameBuffer
-      var renderBuffer = target.renderBuffer
-      var texture = target.texture
-      glDeleteFramebuffers(1, &frameBuffer)
-      glDeleteRenderbuffers(1, &renderBuffer)
-      glDeleteTextures(1, &texture)
-    }
-    targets.removeAll()
-  }
-
-  private func present(target: SurfaceTarget) {
-    let surface = target.surface
-    let keepAlive = target.pixelBuffer
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      _ = keepAlive
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      self.contents = surface
-      CATransaction.commit()
     }
   }
 }

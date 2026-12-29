@@ -15,14 +15,13 @@ struct DisplayColorConfiguration: Equatable {
   let targetTransfer: String
   /// Whether the layer advertises an EDR/wide-gamut color space.
   let edr: Bool
-  /// Layer color space label (`extendedLinearSRGB`, `extendedLinearDisplayP3`,
-  /// `sRGB`).
+  /// Layer color space label (`itur_2100_PQ`, `displayP3_PQ`, `sRGB`).
   let layerColorSpace: String
   /// Whether automatic ICC handling is disabled (explicit target colors).
   let disableAutoICC: Bool
-  /// Output reference peak in nits for linear HDR output. libplacebo scales
-  /// linear surface values by this peak (a 1000-nit highlight lands near
-  /// 5.0 on an extended-linear surface). `nil` keeps mpv's automatic target.
+  /// Output display peak in nits for mpv's `target-peak`. For HDR output this
+  /// is the display's HDR peak luminance; `"auto"` (or `nil`) keeps mpv's
+  /// automatic target.
   let targetPeak: String?
 
   static let sdr = DisplayColorConfiguration(
@@ -50,13 +49,18 @@ struct DisplayCapability {
   let maximumPotentialEDR: Double
   let currentHeadroom: Double
   let scale: Double
+  /// Display HDR peak luminance in nits, read from CoreDisplay
+  /// (`NonReferencePeakHDRLuminance` on Apple Silicon, `DisplayBacklight` on
+  /// Intel); the same source IINA uses for mpv's `target-peak`.
+  let peakHDRLuminance: Int?
 
   static let unknown = DisplayCapability(
     displayId: nil,
     hasEDR: false,
     maximumPotentialEDR: 1.0,
     currentHeadroom: 1.0,
-    scale: 1.0
+    scale: 1.0,
+    peakHDRLuminance: nil
   )
 
   static func from(screen: NSScreen?, window: NSWindow?) -> DisplayCapability {
@@ -75,8 +79,37 @@ struct DisplayCapability {
       hasEDR: potential > 1.0,
       maximumPotentialEDR: potential,
       currentHeadroom: current,
-      scale: Double(screen.backingScaleFactor)
+      scale: Double(screen.backingScaleFactor),
+      peakHDRLuminance: peakHDRLuminance(displayId: displayId)
     )
+  }
+
+  /// Reads the HDR peak luminance of the display from CoreDisplay. Returns nil
+  /// when the framework or the keys are unavailable (mpv `auto` is used).
+  private static func peakHDRLuminance(displayId: Int?) -> Int? {
+    guard let displayId = displayId, displayId > 0,
+      let handle = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY)
+    else { return nil }
+    defer { dlclose(handle) }
+    guard let symbol = dlsym(handle, "CoreDisplay_DisplayCreateInfoDictionary") else { return nil }
+    typealias InfoFunction = @convention(c) (UInt32) -> Unmanaged<CFDictionary>?
+    let createInfo = unsafeBitCast(symbol, to: InfoFunction.self)
+    guard let info = createInfo(UInt32(displayId))?.takeRetainedValue() as? [String: Any] else {
+      return nil
+    }
+    if let value = (info["NonReferencePeakHDRLuminance"] as? NSNumber)?.intValue, value > 0 {
+      return value
+    }
+    if let value = (info["NonReferencePeakHDRLuminance"] as? Int), value > 0 {
+      return value
+    }
+    if let value = (info["DisplayBacklight"] as? NSNumber)?.intValue, value > 0 {
+      return value
+    }
+    if let value = (info["DisplayBacklight"] as? Int), value > 0 {
+      return value
+    }
+    return nil
   }
 }
 
@@ -121,40 +154,40 @@ enum DisplayColorPolicy {
       return .sdr
     }
     if intent.range == "preferHdr" || intent.range == "auto" {
-      // macOS Core Animation does not expand PQ-tagged IOSurface contents into
-      // EDR headroom: the compositor shows PQ values as-is, so the picture
-      // stays in the SDR range. Render linear light (PQ EOTF applied by mpv,
-      // normalized to `target-peak`) into an extended-linear surface instead;
-      // the system passes those 16-bit float values through 1:1 up to the
-      // display's EDR headroom.
+      // HDR is output as PQ straight to a PQ-tagged layer, the same way IINA
+      // does it: mpv keeps the source PQ transfer (`target-trc=pq`; HLG is
+      // converted to PQ) and primaries, the layer's colorspace tells Core
+      // Animation the frames are absolute PQ light, and macOS maps that to the
+      // display's EDR headroom. `target-peak` is the display's HDR peak.
+      let targetPeak = display.peakHDRLuminance.map(String.init) ?? "auto"
       if source.isPQ && source.isBT2020 {
         return DisplayColorConfiguration(
           targetPrimaries: "bt.2020",
-          targetTransfer: "linear",
+          targetTransfer: "pq",
           edr: true,
-          layerColorSpace: "extendedLinearSRGB",
+          layerColorSpace: "itur_2100_PQ",
           disableAutoICC: true,
-          targetPeak: "1000"
+          targetPeak: targetPeak
         )
       }
       if source.isPQ && source.isDisplayP3 {
         return DisplayColorConfiguration(
           targetPrimaries: "display-p3",
-          targetTransfer: "linear",
+          targetTransfer: "pq",
           edr: true,
-          layerColorSpace: "extendedLinearDisplayP3",
+          layerColorSpace: "displayP3_PQ",
           disableAutoICC: true,
-          targetPeak: "1000"
+          targetPeak: targetPeak
         )
       }
       if source.transfer == "hlg" && source.isBT2020 && hlgValidated {
         return DisplayColorConfiguration(
           targetPrimaries: "bt.2020",
-          targetTransfer: "linear",
+          targetTransfer: "pq",
           edr: true,
-          layerColorSpace: "extendedLinearSRGB",
+          layerColorSpace: "itur_2100_PQ",
           disableAutoICC: true,
-          targetPeak: "1000"
+          targetPeak: targetPeak
         )
       }
     }
@@ -164,10 +197,10 @@ enum DisplayColorPolicy {
   /// Builds the layer color space for a configuration label.
   static func layerColorSpace(for label: String) -> CGColorSpace? {
     switch label {
-    case "extendedLinearSRGB":
-      return CGColorSpace(name: CGColorSpace.extendedLinearSRGB) ?? CGColorSpace(name: CGColorSpace.sRGB)
-    case "extendedLinearDisplayP3":
-      return CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? CGColorSpace(name: CGColorSpace.sRGB)
+    case "itur_2100_PQ":
+      return CGColorSpace(name: CGColorSpace.itur_2100_PQ) ?? CGColorSpace(name: CGColorSpace.sRGB)
+    case "displayP3_PQ":
+      return CGColorSpace(name: CGColorSpace.displayP3_PQ) ?? CGColorSpace(name: CGColorSpace.sRGB)
     default:
       return CGColorSpace(name: CGColorSpace.sRGB)
     }
@@ -191,14 +224,15 @@ enum DisplayColorPolicy {
     // Reset mode-specific overrides so previous HDR decisions never leak into
     // the next configuration.
     if configuration.edr {
-      // Keep libplacebo's automatic tone mapping untouched; HDR output is
-      // direct (no SDR mapping). The explicit peak sets the linear surface
-      // normalization (values above 1.0 carry real EDR headroom).
-      _ = MpvBridge.setString(mpv, "hdr-compute-peak", "no")
+      // HDR: keep PQ output and let macOS map it into the display's EDR
+      // headroom. `target-peak` is the display's HDR peak; tone mapping
+      // matches IINA's defaults (`auto`, `default` parameter).
       _ = MpvBridge.setString(mpv, "target-peak", configuration.targetPeak ?? "auto")
-    } else {
-      _ = MpvBridge.setString(mpv, "hdr-compute-peak", "no")
       _ = MpvBridge.setString(mpv, "tone-mapping", "auto")
+      _ = MpvBridge.setString(mpv, "tone-mapping-param", "default")
+    } else {
+      _ = MpvBridge.setString(mpv, "tone-mapping", "auto")
+      _ = MpvBridge.setString(mpv, "tone-mapping-param", "default")
       _ = MpvBridge.setString(mpv, "target-peak", "auto")
     }
     return ok

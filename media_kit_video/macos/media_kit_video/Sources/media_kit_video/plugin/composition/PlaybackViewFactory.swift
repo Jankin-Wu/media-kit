@@ -33,19 +33,23 @@ final class PlaybackViewFactory: NSObject, FlutterPlatformViewFactory {
 
 /// Host view for the native playback output: the GL layer draws video, the
 /// overlay host draws subtitles and danmaku, and the view passes pointer input
-/// through so Flutter owns interaction. A `CALayer` mask is used while the
-/// first frame of a new media generation is pending.
+/// through so Flutter owns interaction. A cover view is used while the first
+/// frame of a new media generation is pending.
 final class PlaybackHostView: NSView {
   var viewId: Int64 = -1
   var hostId: String = ""
   weak var registry: CompositionRegistry?
 
-  /// Native video layer (float EDR `CAOpenGLLayer`).
+  /// Native video layer (float EDR `CAOpenGLLayer`). It must be the backing
+  /// layer of its own view: Core Animation only drives `CAOpenGLLayer` draws
+  /// for a layer backing a view.
   private(set) var playbackLayer: PlaybackGLLayer?
+  /// View hosting `playbackLayer`.
+  private var videoView: NSView?
   /// Native text/danmaku overlay.
   private(set) var overlayHost: OverlayHost?
   /// Opaque cover shown between `beginMedia` and the first committed frame.
-  private(set) var maskLayer: CALayer?
+  private var maskView: NSView?
 
   private var screenObserver: NSObjectProtocol?
   private var backingObserver: NSKeyValueObservation?
@@ -80,9 +84,14 @@ final class PlaybackHostView: NSView {
       }
       return self.handleDraw(context: context, fbo: fbo, width: width, height: height)
     }
-    glLayer.frame = bounds
-    glLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-    layer?.addSublayer(glLayer)
+    let videoView = NSView(frame: bounds)
+    videoView.layer = glLayer
+    videoView.wantsLayer = true
+    videoView.autoresizingMask = [.width, .height]
+    videoView.wantsBestResolutionOpenGLSurface = true
+    videoView.wantsExtendedDynamicRangeOpenGLSurface = true
+    addSubview(videoView)
+    self.videoView = videoView
     playbackLayer = glLayer
 
     let overlay = OverlayHost(frame: bounds)
@@ -90,12 +99,12 @@ final class PlaybackHostView: NSView {
     addSubview(overlay)
     overlayHost = overlay
 
-    let mask = CALayer()
-    mask.backgroundColor = NSColor.black.cgColor
-    mask.frame = bounds
-    mask.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-    layer?.addSublayer(mask)
-    maskLayer = mask
+    let maskView = NSView(frame: bounds)
+    maskView.wantsLayer = true
+    maskView.layer?.backgroundColor = NSColor.black.cgColor
+    maskView.autoresizingMask = [.width, .height]
+    addSubview(maskView)
+    self.maskView = maskView
     setMasked(true)
   }
 
@@ -103,7 +112,7 @@ final class PlaybackHostView: NSView {
   func setMasked(_ masked: Bool) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    maskLayer?.isHidden = !masked
+    maskView?.isHidden = !masked
     CATransaction.commit()
   }
 
@@ -119,9 +128,7 @@ final class PlaybackHostView: NSView {
     super.layout()
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    playbackLayer?.frame = bounds
     overlayHost?.frame = bounds
-    maskLayer?.frame = bounds
     CATransaction.commit()
     if bounds.size != lastBoundsSize {
       lastBoundsSize = bounds.size

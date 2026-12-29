@@ -640,6 +640,12 @@ final class OutputSession {
       return PlaybackGLLayer.DrawResult(rendered: false, skipped: true, contextChanged: false)
     }
 
+    // The drawable is a Core Animation OpenGL framebuffer; clear it first so
+    // a skipped draw (no frame yet, busy, occluded) presents black instead of
+    // undefined drawable contents.
+    glClearColor(0, 0, 0, 1)
+    glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
+
     var contextChanged = false
     if renderer == nil {
       // First draw: create the render context on this (layer) context.
@@ -710,15 +716,13 @@ final class OutputSession {
       schedulePropertyRefresh()
     }
 
-    glClearColor(0, 0, 0, 1)
-    glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
     let status = renderer.render(
       fbo: fbo,
       width: width,
       height: height,
-      // The target is an IOSurface whose first scanline is the top row, so
-      // mpv must write with a top-left orientation (no extra Y flip).
-      flipY: false,
+      // The drawable is a standard OpenGL framebuffer (origin at the
+      // bottom-left), so mpv must flip the Y axis.
+      flipY: true,
       depth: renderer.depthBits
     )
     if status == MpvOpenGLRenderer.renderSkippedStatus {
@@ -944,8 +948,8 @@ final class OutputSession {
       "appKitView": true,
       "openGL": true,
       "gpuNext": activeRenderer == "gpu-next",
-      "pq": outputTransfer == "pq" || outputTransfer == "linear",
-      "evidence": activeRenderer == "gpu-next" && (outputTransfer == "pq" || outputTransfer == "linear") ? "validated" : "initialized",
+      "pq": outputTransfer == "pq",
+      "evidence": activeRenderer == "gpu-next" && outputTransfer == "pq" ? "validated" : "initialized",
     ]
     var wire: [String: Any] = [
       "state": wireState(),
