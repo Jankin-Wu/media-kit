@@ -227,7 +227,10 @@ final class CompositionRegistry: NSObject, FlutterStreamHandler {
     case "prepare":
       handlePrepare(hostId: hostId, dict: dict, result: result)
     case "snapshot":
-      handleSnapshot(hostId: hostId, result: result)
+      let resetOverlayPerf = CompositionWire.bool(dict["resetPerf"])
+        ?? CompositionWire.bool(CompositionWire.payload(dict)["resetPerf"])
+        ?? false
+      handleSnapshot(hostId: hostId, resetOverlayPerf: resetOverlayPerf, result: result)
     case "detach":
       handleDetach(hostId: hostId, dict: dict, result: result)
     case "cancelPrepare":
@@ -325,12 +328,12 @@ final class CompositionRegistry: NSObject, FlutterStreamHandler {
     result(response)
   }
 
-  private func handleSnapshot(hostId: String, result: @escaping FlutterResult) {
+  private func handleSnapshot(hostId: String, resetOverlayPerf: Bool = false, result: @escaping FlutterResult) {
     stateLock.lock()
     let session = sessions[hostId]
     stateLock.unlock()
     if let session = session {
-      result(session.snapshotWire())
+      result(session.snapshotWire(resetOverlayPerf: resetOverlayPerf))
       return
     }
     stateLock.lock()
@@ -497,7 +500,7 @@ final class CompositionRegistry: NSObject, FlutterStreamHandler {
           kind: kind
         ))
       }
-      result(session.appendDanmaku(batchId: batchId, fromUs: fromUs, toUs: toUs, items: items))
+      result(session.appendDanmaku(batchId: batchId, fromUs: fromUs, toUs: toUs, items: items, timelineGen: timelineGen))
     case "options":
       let revision = Int(CompositionWire.int(payload["revision"]) ?? 0)
       let options = OverlayOptions(
@@ -506,7 +509,8 @@ final class CompositionRegistry: NSObject, FlutterStreamHandler {
         fontFamily: CompositionWire.string(payload["font"]) ?? "PingFang SC",
         fontSize: CompositionWire.double(payload["fontSize"]) ?? 20,
         durationUs: CompositionWire.int(payload["durationUs"]) ?? 10_000_000,
-        staticDurationUs: CompositionWire.int(payload["staticDurationUs"]) ?? 5_000_000
+        staticDurationUs: CompositionWire.int(payload["staticDurationUs"]) ?? 5_000_000,
+        visible: CompositionWire.bool(payload["visible"]) ?? true
       )
       result(session.setOverlayOptions(revision: revision, options: options))
     default:

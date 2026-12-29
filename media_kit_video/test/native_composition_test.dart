@@ -285,9 +285,11 @@ void main() {
         const CompositionViewport(width: 1280, height: 800),
       );
       expect(changedRevision, 2);
-      expect(controller.setViewport(
-        const CompositionViewport(width: 1280, height: 720),
-      ), 3);
+      expect(
+          controller.setViewport(
+            const CompositionViewport(width: 1280, height: 720),
+          ),
+          3);
 
       await controller.dispose();
     });
@@ -574,7 +576,8 @@ void main() {
       await controller.dispose();
     });
 
-    test('resetTimeline allows restarted danmaku batch ids and item ids', () async {
+    test('resetTimeline allows restarted danmaku batch ids and item ids',
+        () async {
       final commands = _FakeCommands();
       final controller = NativeCompositionController.create(
         _fakePlayer(),
@@ -964,6 +967,151 @@ void main() {
       expect(gateCompleted, isTrue);
       expect(platform.videoControllerCompleter.isCompleted, isTrue);
 
+      await controller.dispose();
+    });
+  });
+
+  group('NativeCompositionController overlay hardening', () {
+    Future<NativeCompositionController> readyController(
+      _FakeCommands commands,
+      _FakeEvents events,
+    ) async {
+      final controller = NativeCompositionController.create(
+        _fakePlayer(),
+        options: _nativeOptions,
+        commands: commands,
+        events: events.asTransport(),
+      );
+      await Future<void>.delayed(Duration.zero);
+      commands.prepareCompleter.complete(<String, Object?>{
+        'bindingId': 12,
+        'outputEpoch': 2,
+      });
+      await Future<void>.delayed(Duration.zero);
+      events.controller.add(<String, Object?>{
+        'v': 1,
+        'hostId': controller.hostId,
+        'bindingId': 12,
+        'outputEpoch': 2,
+        'eventSeq': 1,
+        'op': 'contextReady',
+        'payload': <String, Object?>{'activeRenderer': 'gpu-next'},
+      });
+      await controller.ready;
+      final gen = controller.beginMedia(1);
+      expect(gen, greaterThan(0));
+      await Future<void>.delayed(Duration.zero);
+      return controller;
+    }
+
+    test('CompositionOverlayOptions visible wire and equality', () {
+      const defaults = CompositionOverlayOptions();
+      expect(defaults.visible, isTrue);
+      expect(defaults.toWire()['visible'], isTrue);
+      expect(
+          defaults.toWire()['v'], isNull); // protocol version lives on envelope
+
+      const hidden = CompositionOverlayOptions(visible: false);
+      expect(hidden.visible, isFalse);
+      expect(hidden.toWire()['visible'], isFalse);
+      expect(hidden, isNot(equals(defaults)));
+      expect(defaults, equals(const CompositionOverlayOptions(visible: true)));
+    });
+
+    test('appendDanmakuAsync rolls back ids on busy so retry delivers them',
+        () async {
+      final commands = _FakeCommands();
+      final events = _FakeEvents();
+      final controller = await readyController(commands, events);
+
+      var busyNext = true;
+      commands.responder = (method, arguments) {
+        if (method == 'danmaku' && busyNext) {
+          busyNext = false;
+          return <String, Object?>{'ack': 'busy'};
+        }
+        return null;
+      };
+
+      const item = DanmakuItem(
+        id: 10,
+        startUs: 1000000,
+        text: 'retry me',
+        argb: 0xFFFFFFFF,
+      );
+      final ack1 = await controller.appendDanmakuAsync(
+        const DanmakuBatch(
+          batchId: 1,
+          fromUs: 1000000,
+          toUs: 6000000,
+          items: <DanmakuItem>[item],
+        ),
+      );
+      expect(ack1, NativeCompositionAck.busy);
+      expect(controller.debugSeenDanmakuIdCount, 0);
+
+      final sent1 = commands.envelopesFor('danmaku');
+      expect(sent1, hasLength(1));
+      expect(sent1.first['timelineGen'], controller.timelineGeneration);
+
+      // Retry with a fresh batchId and the same item id: must be delivered.
+      final ack2 = await controller.appendDanmakuAsync(
+        const DanmakuBatch(
+          batchId: 2,
+          fromUs: 1000000,
+          toUs: 6000000,
+          items: <DanmakuItem>[item],
+        ),
+      );
+      expect(ack2, NativeCompositionAck.accepted);
+      expect(controller.debugSeenDanmakuIdCount, 1);
+      final sent2 = commands.envelopesFor('danmaku');
+      expect(sent2, hasLength(2));
+      final items = (sent2.last['payload'] as Map)['items'] as List<Object?>;
+      expect(items, hasLength(1));
+      expect((items.first as Map)['id'], 10);
+
+      // Synchronous wrapper still reports duplicate batchId as stale.
+      expect(
+        controller.appendDanmaku(
+          const DanmakuBatch(
+            batchId: 2,
+            fromUs: 1000000,
+            toUs: 6000000,
+            items: <DanmakuItem>[item],
+          ),
+        ),
+        NativeCompositionAck.stale,
+      );
+      await controller.dispose();
+    });
+
+    test('_seenDanmakuIds stays bounded under high volume', () async {
+      final commands = _FakeCommands();
+      final events = _FakeEvents();
+      final controller = await readyController(commands, events);
+
+      for (var batch = 1; batch <= 220; batch++) {
+        final items = List<DanmakuItem>.generate(
+          100,
+          (i) => DanmakuItem(
+            id: (batch - 1) * 100 + i,
+            startUs: batch * 1000000,
+            text: 'item ${(batch - 1) * 100 + i}',
+            argb: 0xFFFFFFFF,
+          ),
+        );
+        await controller.appendDanmakuAsync(
+          DanmakuBatch(
+            batchId: batch,
+            fromUs: batch * 1000000,
+            toUs: (batch + 5) * 1000000,
+            items: items,
+          ),
+        );
+      }
+      expect(controller.debugSeenDanmakuIdCount, lessThanOrEqualTo(20000));
+      expect(controller.debugSeenDanmakuIdCount, greaterThan(10000));
       await controller.dispose();
     });
   });

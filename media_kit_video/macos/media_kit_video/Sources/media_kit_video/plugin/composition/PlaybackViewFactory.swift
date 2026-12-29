@@ -128,6 +128,13 @@ final class PlaybackHostView: NSView {
     setMasked(true)
   }
 
+  /// Injects the session-owned timeline so state pushed before attachment or
+  /// across view re-creations is preserved.
+  func setOverlayTimeline(_ timeline: OverlayTimeline) {
+    overlayHost?.timeline = timeline
+    overlayHost?.refresh()
+  }
+
   /// Shows or hides the opaque cover used while a generation is pending.
   func setMasked(_ masked: Bool) {
     CATransaction.begin()

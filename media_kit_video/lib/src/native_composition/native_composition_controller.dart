@@ -4,6 +4,7 @@
 /// All rights reserved.
 /// Use of this source code is governed by MIT license that can be found in the LICENSE file.
 import 'dart:async';
+import 'dart:collection' show ListQueue;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -228,6 +229,28 @@ class NativeCompositionController implements CompositionVideoHost {
   final Map<int, Completer<FirstFrameResult>> _firstFrameWaiters = {};
   final Map<int, FirstFrameResult> _firstFrameResults = {};
   final Set<int> _seenDanmakuIds = <int>{};
+  final ListQueue<int> _seenDanmakuIdOrder = ListQueue<int>();
+  static const int _maxSeenDanmakuIds = 20000;
+
+  @visibleForTesting
+  int get debugSeenDanmakuIdCount => _seenDanmakuIds.length;
+
+  /// Diagnostics-only count for non-test runtime inspection (driver probes).
+  int get danmakuSeenIdCountForDiagnostics => _seenDanmakuIds.length;
+
+  void _pruneSeenDanmakuIds() {
+    while (_seenDanmakuIds.length > _maxSeenDanmakuIds &&
+        _seenDanmakuIdOrder.isNotEmpty) {
+      _seenDanmakuIds.remove(_seenDanmakuIdOrder.removeFirst());
+    }
+  }
+
+  void _rollbackSeenDanmakuIds(Iterable<int> ids) {
+    for (final id in ids) {
+      _seenDanmakuIds.remove(id);
+    }
+  }
+
   CompositionViewport? _pendingViewport;
   CompositionViewport? _lastRequestedViewport;
   CompositionClock? _lastClock;
@@ -1001,6 +1024,7 @@ class NativeCompositionController implements CompositionVideoHost {
     _lastClock = null;
     _lastClockTimelineGeneration = null;
     _seenDanmakuIds.clear();
+    _seenDanmakuIdOrder.clear();
     _batchCounter = 0;
     _pendingCommands.clear();
     _pendingMediaStarts
@@ -1113,17 +1137,38 @@ class NativeCompositionController implements CompositionVideoHost {
   /// Appends one danmaku batch.
   ///
   /// Duplicate item ids are dropped. Returns `invalid` for batches violating
-  /// the size limits and `stale` for out-of-order batch ids.
+  /// the size limits and `stale` for out-of-order batch ids. Fire-and-forget:
+  /// if the native host later replies `busy`, the reserved ids are rolled back
+  /// so a subsequent retry can deliver them.
   NativeCompositionAck appendDanmaku(DanmakuBatch batch) {
     if (_disposed) return NativeCompositionAck.stale;
     if (!batch.isValid) return NativeCompositionAck.invalid;
     if (batch.batchId != 0 && batch.batchId <= _batchCounter) {
       return NativeCompositionAck.stale;
     }
-    final List<DanmakuItem> filtered = <DanmakuItem>[];
-    for (final item in batch.items) {
-      if (_seenDanmakuIds.add(item.id)) filtered.add(item);
+    unawaited(appendDanmakuAsync(batch));
+    return NativeCompositionAck.accepted;
+  }
+
+  /// Appends one danmaku batch and completes with the native ack. When the
+  /// native ack is not `accepted`, ids reserved for this batch are released
+  /// from `_seenDanmakuIds` so retrying the items is not suppressed as dupes.
+  Future<NativeCompositionAck> appendDanmakuAsync(DanmakuBatch batch) async {
+    if (_disposed) return NativeCompositionAck.stale;
+    if (!batch.isValid) return NativeCompositionAck.invalid;
+    if (batch.batchId != 0 && batch.batchId <= _batchCounter) {
+      return NativeCompositionAck.stale;
     }
+    final List<DanmakuItem> filtered = <DanmakuItem>[];
+    final List<int> addedIds = <int>[];
+    for (final item in batch.items) {
+      if (_seenDanmakuIds.add(item.id)) {
+        filtered.add(item);
+        addedIds.add(item.id);
+        _seenDanmakuIdOrder.addLast(item.id);
+      }
+    }
+    _pruneSeenDanmakuIds();
     if (batch.batchId > _batchCounter) _batchCounter = batch.batchId;
     if (filtered.isEmpty) return NativeCompositionAck.accepted;
     final filteredBatch = DanmakuBatch(
@@ -1136,8 +1181,11 @@ class NativeCompositionController implements CompositionVideoHost {
       _enqueuePendingCommand('danmaku', filteredBatch.toWire());
       return NativeCompositionAck.accepted;
     }
-    unawaited(_sendCommand('danmaku', filteredBatch.toWire()));
-    return NativeCompositionAck.accepted;
+    final ack = await _sendCommand('danmaku', filteredBatch.toWire());
+    if (ack != NativeCompositionAck.accepted) {
+      _rollbackSeenDanmakuIds(addedIds);
+    }
+    return ack;
   }
 
   /// Pushes the playback clock anchor. Coalesces with the previous anchor of
@@ -1198,7 +1246,9 @@ class NativeCompositionController implements CompositionVideoHost {
     _lastClock = null;
     _lastClockTimelineGeneration = generation;
     _seenDanmakuIds.clear();
+    _seenDanmakuIdOrder.clear();
     _batchCounter = 0;
+    _pendingCommands.removeWhere((command) => command.op == 'danmaku');
     _updateStatus(timelineGen: generation);
     final payload = <String, Object?>{
       'timelineGen': generation,
@@ -1232,6 +1282,48 @@ class NativeCompositionController implements CompositionVideoHost {
       // Return the last known status.
     }
     return _status.value;
+  }
+
+  /// Fetches raw overlay diagnostics (`overlay` and `overlayPerf` maps) from
+  /// the native host without disturbing the controller's status listenable.
+  /// Used by diagnostics and automated A/B benchmarks.
+  Future<Map<String, Object?>> overlayDiagnostics(
+      {bool resetPerf = false}) async {
+    if (_disposed || _host != NativeCompositionHost.native) {
+      return <String, Object?>{
+        'activeHost':
+            _host == NativeCompositionHost.native ? 'native' : 'texture',
+      };
+    }
+    try {
+      final envelope = CompositionEnvelope(
+        op: 'snapshot',
+        hostId: _hostId,
+        bindingId: _bindingId == 0 ? null : _bindingId,
+        outputEpoch: _outputEpoch == 0 ? null : _outputEpoch,
+        seq: ++_seq,
+      ).toWire();
+      final Map<String, Object?> request = resetPerf
+          ? <String, Object?>{...envelope, 'resetPerf': true}
+          : envelope;
+      final Object? raw = await _commands.invoke('snapshot', request);
+      final map = _payloadOf(raw);
+      final overlay = map['overlay'];
+      final perf = map['overlayPerf'];
+      return <String, Object?>{
+        'activeHost':
+            _host == NativeCompositionHost.native ? 'native' : 'texture',
+        'nativeReady': _nativeReady,
+        'timelineGen': _timelineGeneration,
+        if (overlay is Map) 'overlay': Map<String, Object?>.from(overlay),
+        if (perf is Map) 'overlayPerf': Map<String, Object?>.from(perf),
+      };
+    } catch (_) {
+      return <String, Object?>{
+        'activeHost':
+            _host == NativeCompositionHost.native ? 'native' : 'texture',
+      };
+    }
   }
 
   /// Releases the native binding and output. Idempotent; never disposes the

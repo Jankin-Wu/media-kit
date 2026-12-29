@@ -8,7 +8,8 @@ import QuartzCore
 ///
 /// It never accepts pointer input (`hitTest` returns nil) so Flutter owns all
 /// interaction. Text is drawn with Core Text/AppKit attributed strings on the
-/// main thread; a display timer advances animated danmaku while active.
+/// main thread; danmaku advances on the screen's display link (macOS 14+) or a
+/// 60 Hz fallback timer (macOS 12–13) while active.
 final class OverlayHost: NSView {
   /// Current geometry in logical points, relative to the viewport's top-left.
   var geometry: CompositionGeometry = .zero {
@@ -17,16 +18,25 @@ final class OverlayHost: NSView {
     }
   }
 
-  /// Clock/danmaku/subtitle state. Mutated on the main thread only.
-  let timeline = OverlayTimeline()
+  /// Clock/danmaku/subtitle state shared with `OutputSession`. Mutated via the
+  /// session (thread-safe inside `OverlayTimeline`) and drawn on the main thread.
+  var timeline: OverlayTimeline = OverlayTimeline() {
+    didSet {
+      if oldValue !== timeline { refresh() }
+    }
+  }
 
   private var displayTimer: Timer?
+  private var displayLink: AnyObject?
   private var cachedMeasurements: [String: CGFloat] = [:]
-  private var cachedFontSize: CGFloat = 0
-  private var cachedFontFamily: String = ""
-  private var cachedFontKey: String = ""
-  private var cachedFont: NSFont?
+  private var cachedFonts: [String: NSFont] = [:]
   private let cachedDanmakuImages = NSCache<NSString, DanmakuBitmapBox>()
+
+  // Draw performance counters for diagnostics/benchmarks.
+  private var perfDrawCount: UInt64 = 0
+  private var perfTotalDrawMs: Double = 0
+  private var perfMaxDrawMs: Double = 0
+  private var perfWindowStartHostTime: CFTimeInterval?
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -45,6 +55,10 @@ final class OverlayHost: NSView {
 
   override func viewDidChangeBackingProperties() {
     super.viewDidChangeBackingProperties()
+    if #available(macOS 14.0, *), displayLink != nil {
+      stopTimer()
+      updateTimer()
+    }
     needsDisplay = true
   }
 
@@ -63,44 +77,103 @@ final class OverlayHost: NSView {
     }
   }
 
+  deinit {
+    displayTimer?.invalidate()
+    if #available(macOS 14.0, *) {
+      (displayLink as? CADisplayLink)?.invalidate()
+    }
+  }
+
   /// Schedules a display around the next frame while there is animated content.
   func refresh() {
     updateTimer()
-    needsDisplay = true
+    // While danmaku animation is running on the display link, redraw on the
+    // next vsync instead of also forcing an immediate draw on every batch/clock
+    // push from Dart (which previously pushed draw rate well above refresh rate).
+    let shouldAnimate = timeline.shouldAnimateDanmaku()
+    let linkActive = if #available(macOS 14.0, *) {
+      displayLink != nil
+    } else {
+      displayTimer != nil
+    }
+    if !(shouldAnimate && linkActive && window != nil) {
+      needsDisplay = true
+    }
   }
 
   private func updateTimer() {
     // Subtitle text changes already push `refresh()`; only danmaku advances
-    // continuously between pushes. Avoid a permanent 60 Hz redraw loop for
-    // static subtitles.
+    // continuously between pushes. Avoid a permanent redraw loop for static
+    // subtitles.
     let shouldAnimate = timeline.shouldAnimateDanmaku()
-    if shouldAnimate, displayTimer == nil, window != nil {
+    guard shouldAnimate, window != nil else {
+      stopTimer()
+      return
+    }
+    if #available(macOS 14.0, *) {
+      if displayTimer != nil {
+        displayTimer?.invalidate()
+        displayTimer = nil
+      }
+      if displayLink == nil {
+        let link = self.displayLink(
+          target: self,
+          selector: #selector(handleDisplayLinkTick(_:))
+        )
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+      }
+    } else if displayTimer == nil {
       let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
         guard let self = self else { return }
-        if !self.timeline.shouldAnimateDanmaku() {
-          self.stopTimer()
-        }
-        self.needsDisplay = true
+        self.handleFrameTick()
       }
       RunLoop.main.add(timer, forMode: .common)
       displayTimer = timer
-    } else if !shouldAnimate {
-      stopTimer()
     }
+  }
+
+  @available(macOS 14.0, *)
+  @objc private func handleDisplayLinkTick(_ link: CADisplayLink) {
+    _ = link
+    handleFrameTick()
+  }
+
+  private func handleFrameTick() {
+    guard timeline.shouldAnimateDanmaku() else {
+      stopTimer()
+      needsDisplay = true
+      return
+    }
+    // drawDanmaku steps the simulation once per painted frame. Only step here
+    // while opacity == 0 skips painting so positions and static lifetimes still
+    // track effective wall-clock time and restoring opacity never teleports items.
+    if timeline.options.opacity <= 0, bounds.width > 0, bounds.height > 0 {
+      timeline.advanceDanmakuFrame(
+        visibleRect: CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height),
+        at: ClockAnchor.now(),
+        measure: danmakuMeasure
+      )
+    }
+    needsDisplay = true
   }
 
   private func stopTimer() {
     displayTimer?.invalidate()
     displayTimer = nil
+    if #available(macOS 14.0, *) {
+      (displayLink as? CADisplayLink)?.invalidate()
+      displayLink = nil
+    }
   }
 
   override func draw(_ dirtyRect: NSRect) {
     _ = dirtyRect
+    let start = CFAbsoluteTimeGetCurrent()
     guard let context = NSGraphicsContext.current?.cgContext else { return }
     context.clear(bounds)
 
     let visible = geometry.visibleRect
-    let position = timeline.position()
     let visibleRect = NSRect(
       x: visible.minX,
       y: bounds.height - visible.maxY,
@@ -112,36 +185,59 @@ final class OverlayHost: NSView {
     // fills the player area over any letterbox bars. Subtitles stay inside
     // the visible video rect.
     let danmakuArea = NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
-    drawDanmaku(context: context, area: danmakuArea, positionUs: position)
+    drawDanmaku(context: context, area: danmakuArea)
     drawSubtitle(context: context, visibleRect: visibleRect)
+
+    let costMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+    if perfWindowStartHostTime == nil {
+      perfWindowStartHostTime = ClockAnchor.now()
+    }
+    perfDrawCount &+= 1
+    perfTotalDrawMs += costMs
+    perfMaxDrawMs = max(perfMaxDrawMs, costMs)
   }
 
-  private func drawDanmaku(
-    context: CGContext,
-    area: NSRect,
-    positionUs: Int64
-  ) {
-    let options = timeline.options
-    let fontSize = CGFloat(options.fontSize)
-    let placements = timeline.activeDanmaku(
-      visibleRect: CGRect(
-        x: area.minX,
-        y: area.minY,
-        width: area.width,
-        height: area.height
-      ),
-      positionUs: positionUs
-    ) { item, size in
-      measure(item.text, family: options.fontFamily, fontSize: size)
+  /// Draw timing summary. Optionally resets counters to start a measurement window.
+  func perfSummary(reset: Bool = false) -> [String: Any] {
+    let now = ClockAnchor.now()
+    let start = perfWindowStartHostTime ?? now
+    let windowSeconds = max(0, now - start)
+    let draws = perfDrawCount
+    let avgMs = draws > 0 ? perfTotalDrawMs / Double(draws) : 0
+    let result: [String: Any] = [
+      "windowSeconds": windowSeconds,
+      "drawCount": Int(draws),
+      "drawsPerSecond": windowSeconds > 0.05 ? Double(draws) / windowSeconds : 0,
+      "averageDrawMs": avgMs,
+      "maxDrawMs": perfMaxDrawMs,
+    ]
+    if reset {
+      perfDrawCount = 0
+      perfTotalDrawMs = 0
+      perfMaxDrawMs = 0
+      perfWindowStartHostTime = now
+      timeline.resetPerfStats()
     }
-    guard !placements.isEmpty else { return }
+    return result
+  }
+
+  private func danmakuMeasure(_ text: String, family: String, fontSize: CGFloat) -> CGSize {
+    return CGSize(
+      width: measure(text, family: family, fontSize: fontSize),
+      height: danmakuGlyphHeight(family: family, fontSize: fontSize)
+    )
+  }
+
+  private func drawDanmaku(context: CGContext, area: NSRect) {
+    let options = timeline.options
+    guard options.visible else { return }
     let opacity = CGFloat(max(0, min(1, options.opacity)))
     guard opacity > 0 else { return }
-    // Flutter's canvas_danmaku strokes with a 1.5pt opaque black outline and
-    // applies opacity to the composite; NSAttributedString strokeWidth is a
-    // percentage of the font point size (positive = stroke only).
-    let font = danmakuFont(family: options.fontFamily, size: fontSize)
-    let lineHeight = ("弹" as NSString).size(withAttributes: [.font: font]).height
+    let placements = timeline.activeDanmaku(
+      visibleRect: CGRect(x: 0, y: 0, width: area.width, height: area.height),
+      measure: danmakuMeasure
+    )
+    guard !placements.isEmpty else { return }
     let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1)
     context.saveGState()
     context.clip(to: area)
@@ -149,24 +245,26 @@ final class OverlayHost: NSView {
       guard let bitmap = danmakuBitmap(
         text: placement.item.text,
         argb: placement.item.argb,
-        family: options.fontFamily,
-        fontSize: fontSize,
+        family: placement.family,
+        fontSize: placement.fontSize,
         scale: scale
       ) else { continue }
-      // AppKit coordinates are bottom-left; the protocol is top-left.
-      // Top-align the glyph line with the lane instead of bottom-aligning it
-      // in the taller 1.6em lane box, which sits text a few points too low
-      // compared with the Flutter overlay.
-      let origin = NSPoint(
-        x: placement.x + area.minX,
-        y: area.maxY - placement.y - lineHeight
-      )
+      // AppKit coordinates are bottom-left; placement.y is the item box top
+      // in screen top-left coordinates (same convention as canvas_danmaku).
+      // Text inside the box starts at strokeWidth/2, and inside our bitmap
+      // at danmakuBitmapPadding.
+      let bitmapLeftFromScreenLeft =
+        placement.x + OverlayTimeline.strokeWidth * 0.5 - Self.danmakuBitmapPadding
+      let textLineTopFromScreenTop =
+        placement.y + OverlayTimeline.strokeWidth * 0.5
+      let bitmapTopFromScreenTop = textLineTopFromScreenTop - Self.danmakuBitmapPadding
+      let appKitBottomY = area.maxY - (bitmapTopFromScreenTop + bitmap.size.height)
       context.setAlpha(opacity)
       context.draw(
         bitmap.image,
         in: CGRect(
-          x: origin.x - Self.danmakuBitmapPadding,
-          y: origin.y - Self.danmakuBitmapPadding,
+          x: bitmapLeftFromScreenLeft,
+          y: appKitBottomY,
           width: bitmap.size.width,
           height: bitmap.size.height
         )
@@ -225,9 +323,7 @@ final class OverlayHost: NSView {
   /// so resolve the semibold face through a weighted descriptor.
   private func danmakuFont(family: String, size: CGFloat) -> NSFont {
     let key = "\(family)|\(size)"
-    if key == cachedFontKey, let cachedFont = cachedFont {
-      return cachedFont
-    }
+    if let cached = cachedFonts[key] { return cached }
     let font: NSFont
     if !family.isEmpty {
       let descriptor = NSFontDescriptor(fontAttributes: [
@@ -245,9 +341,16 @@ final class OverlayHost: NSView {
     } else {
       font = NSFont.systemFont(ofSize: size, weight: .semibold)
     }
-    cachedFontKey = key
-    cachedFont = font
+    if cachedFonts.count > 32 {
+      cachedFonts.removeAll(keepingCapacity: true)
+    }
+    cachedFonts[key] = font
     return font
+  }
+
+  private func danmakuGlyphHeight(family: String, fontSize: CGFloat) -> CGFloat {
+    let font = danmakuFont(family: family, size: fontSize)
+    return ("弹" as NSString).size(withAttributes: [.font: font]).height
   }
 
   /// Rasterizes a danmaku once per (text, color, font, scale) so per-frame
@@ -264,11 +367,12 @@ final class OverlayHost: NSView {
       return cached
     }
     let font = danmakuFont(family: family, size: fontSize)
-    let lineHeight = ("弹" as NSString).size(withAttributes: [.font: font]).height
+    let glyphHeight = danmakuGlyphHeight(family: family, fontSize: fontSize)
     let textWidth = measure(text, family: family, fontSize: fontSize)
     let padding = Self.danmakuBitmapPadding
-    let widthPt = max(1, ceil(textWidth + padding * 2))
-    let heightPt = max(1, ceil(lineHeight + padding * 2))
+    // Cap rasterized width like canvas's maxRasterizeSize to avoid huge bitmaps.
+    let widthPt = max(1, min(8192, ceil(textWidth + padding * 2)))
+    let heightPt = max(1, ceil(glyphHeight + padding * 2))
     let pixelWidth = max(1, Int((widthPt * scale).rounded(.up)))
     let pixelHeight = max(1, Int((heightPt * scale).rounded(.up)))
     guard let context = CGContext(
@@ -316,19 +420,18 @@ final class OverlayHost: NSView {
   private static let danmakuBitmapPadding: CGFloat = 2.0
 
   private func measure(_ text: String, family: String, fontSize: CGFloat) -> CGFloat {
-    if fontSize != cachedFontSize || family != cachedFontFamily {
-      cachedFontSize = fontSize
-      cachedFontFamily = family
-      cachedMeasurements.removeAll()
-    }
-    if let cached = cachedMeasurements[text] {
+    let key = "\(family)|\(fontSize)|\(text)"
+    if let cached = cachedMeasurements[key] {
       return cached
     }
     let attributes: [NSAttributedString.Key: Any] = [
       .font: danmakuFont(family: family, size: fontSize),
     ]
     let size = (text as NSString).size(withAttributes: attributes)
-    cachedMeasurements[text] = size.width
+    if cachedMeasurements.count > 4096 {
+      cachedMeasurements.removeAll(keepingCapacity: true)
+    }
+    cachedMeasurements[key] = size.width
     return size.width
   }
 }

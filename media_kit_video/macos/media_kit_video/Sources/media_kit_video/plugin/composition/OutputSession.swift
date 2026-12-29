@@ -129,9 +129,8 @@ final class OutputSession {
   private var widthPx: Int = 0
   private var heightPx: Int = 0
 
-  // Overlay
-  var timeline: OverlayTimeline { overlayHost?.timeline ?? overlayTimeline }
-  private let overlayTimeline = OverlayTimeline()
+  // Overlay: single session-owned timeline, also injected into the view.
+  let timeline = OverlayTimeline()
   private var overlayHost: OverlayHost? { view?.overlayHost }
 
   private var released = false
@@ -186,6 +185,7 @@ final class OutputSession {
       self.lock.lock()
       self.view = view
       self.viewId = viewId
+      view.setOverlayTimeline(self.timeline)
       if self.state == .preparing { self.state = .awaitingView }
       self.lock.unlock()
       self.updateGeometryFromView()
@@ -545,7 +545,16 @@ final class OutputSession {
     return ["ack": "accepted"]
   }
 
-  func appendDanmaku(batchId: Int64, fromUs: Int64, toUs: Int64, items: [DanmakuItem]) -> [String: Any] {
+  func appendDanmaku(
+    batchId: Int64,
+    fromUs: Int64,
+    toUs: Int64,
+    items: [DanmakuItem],
+    timelineGen: Int64? = nil
+  ) -> [String: Any] {
+    if let timelineGen = timelineGen, timelineGen != self.timelineGen {
+      return ["ack": "stale"]
+    }
     guard let accepted = timeline.appendDanmaku(
       batchId: batchId,
       fromUs: fromUs,
@@ -1020,7 +1029,7 @@ final class OutputSession {
     }
   }
 
-  func snapshotWire() -> [String: Any] {
+  func snapshotWire(resetOverlayPerf: Bool = false) -> [String: Any] {
     var wire = statusWire()
     wire["v"] = CompositionProtocol.version
     wire["hostId"] = hostId
@@ -1032,6 +1041,46 @@ final class OutputSession {
     wire["pixelWidth"] = pixelWidth
     wire["pixelHeight"] = pixelHeight
     wire["status"] = statusWire()
+    let options = timeline.options
+    let snap = timeline.debugSnapshot()
+    wire["overlay"] = [
+      "positionUs": snap.positionUs,
+      "wallUs": snap.wallUs,
+      "activeCount": snap.activeCount,
+      "pendingCount": snap.pendingCount,
+      "droppedCount": snap.droppedCount,
+      "visible": snap.visible,
+      "timelineGeneration": timeline.timelineGeneration,
+      "area": options.area,
+      "opacity": options.opacity,
+      "fontSize": options.fontSize,
+      "fontFamily": options.fontFamily,
+      "durationUs": options.durationUs,
+      "staticDurationUs": options.staticDurationUs,
+      "lastFrameCostMs": snap.lastFrameCostMs,
+      "averageFrameCostMs": snap.averageFrameCostMs,
+      "maxFrameCostMs": snap.maxFrameCostMs,
+      "lastAdvanceDeltaMs": snap.lastAdvanceDeltaMs,
+      "drawCount": Int(snap.drawCount),
+      "areaWidth": snap.areaWidth,
+      "areaHeight": snap.areaHeight,
+      "placements": snap.placements.map { placement in
+        [
+          "id": placement.item.id,
+          "kind": placement.item.kind.rawValue,
+          "text": placement.item.text,
+          "startUs": placement.item.startUs,
+          "x": Double(placement.x),
+          "y": Double(placement.y),
+          "width": Double(placement.width),
+          "height": Double(placement.height),
+          "lane": placement.lane,
+        ] as [String: Any]
+      },
+    ] as [String: Any]
+    if let overlayPerf = overlayHost?.perfSummary(reset: resetOverlayPerf) {
+      wire["overlayPerf"] = overlayPerf
+    }
     return wire
   }
 

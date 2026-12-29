@@ -624,8 +624,17 @@ class CompositionOverlayOptions {
   final double opacity;
   final String fontFamily;
   final double fontSize;
+
+  /// Wall-clock cross-screen duration in microseconds (frozen on pause/buffer).
   final int durationUs;
+
+  /// Wall-clock static danmaku lifetime in microseconds.
   final int staticDurationUs;
+
+  /// Master visibility switch. Distinct from `opacity == 0`: hiding clears
+  /// queued/in-flight danmaku on the host, whereas zero opacity keeps them
+  /// advancing invisibly.
+  final bool visible;
 
   const CompositionOverlayOptions({
     this.area = 1.0,
@@ -634,6 +643,7 @@ class CompositionOverlayOptions {
     this.fontSize = 20,
     this.durationUs = 10000000,
     this.staticDurationUs = 5000000,
+    this.visible = true,
   });
 
   Map<String, Object?> toWire() => <String, Object?>{
@@ -643,6 +653,7 @@ class CompositionOverlayOptions {
         'fontSize': fontSize,
         'durationUs': durationUs,
         'staticDurationUs': staticDurationUs,
+        'visible': visible,
       };
 
   @override
@@ -653,7 +664,8 @@ class CompositionOverlayOptions {
       other.fontFamily == fontFamily &&
       other.fontSize == fontSize &&
       other.durationUs == durationUs &&
-      other.staticDurationUs == staticDurationUs;
+      other.staticDurationUs == staticDurationUs &&
+      other.visible == visible;
 
   @override
   int get hashCode => Object.hash(
@@ -663,6 +675,7 @@ class CompositionOverlayOptions {
         fontSize,
         durationUs,
         staticDurationUs,
+        visible,
       );
 }
 
