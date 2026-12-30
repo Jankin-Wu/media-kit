@@ -14,13 +14,25 @@ import QuartzCore
 /// once as `MTLTexture`s and composited on the GPU as premultiplied-alpha quads
 /// (avoiding per-frame CPU alpha blending into a full-window software backing
 /// store). A CPU `draw(_:)` fallback is kept for environments without Metal.
-/// Danmaku advances on the screen's display link (macOS 14+) or a 60 Hz
-/// fallback timer (macOS 12–13) while active.
+/// On Metal the danmaku simulation and GPU submission run on a dedicated serial
+/// render queue driven by a background-RunLoop display link (macOS 14+) or 60 Hz
+/// timer (macOS 12–13), so main-thread UI commits (mouse hover, control-bar
+/// fades, window re-parenting) never stall or bunch up danmaku motion. CPU
+/// fallback keeps using a main-thread display link and `draw(_:)`.
 final class OverlayHost: NSView {
   /// Current geometry in logical points, relative to the viewport's top-left.
-  var geometry: CompositionGeometry = .zero {
-    didSet {
-      if oldValue != geometry { renderOrMarkDisplay() }
+  var geometry: CompositionGeometry {
+    get {
+      surfaceLock.lock()
+      defer { surfaceLock.unlock() }
+      return surfaceGeometry
+    }
+    set {
+      surfaceLock.lock()
+      let changed = surfaceGeometry != newValue
+      surfaceGeometry = newValue
+      surfaceLock.unlock()
+      if changed { refresh() }
     }
   }
 
@@ -34,8 +46,18 @@ final class OverlayHost: NSView {
 
   private var displayTimer: Timer?
   private var displayLink: AnyObject?
-  private var cachedMeasurements: [String: CGFloat] = [:]
+  private weak var attachedWindow: NSWindow?
+  private var detachCleanupScheduled = false
+  private let textWorkLock = NSRecursiveLock()
+  private let cachedMeasurements = NSCache<NSString, NSNumber>()
+  private var cachedGlyphHeights: [String: CGFloat] = [:]
   private var cachedFonts: [String: NSFont] = [:]
+  private let surfaceLock = NSLock()
+  private var surfaceGeometry: CompositionGeometry = .zero
+  private var surfaceWidth: CGFloat = 0
+  private var surfaceHeight: CGFloat = 0
+  private var surfaceScale: CGFloat = 1
+  private var surfaceAttached = false
   private let cachedDanmakuImages = NSCache<NSString, DanmakuBitmapBox>()
   private var metalRenderer: OverlayMetalRenderer?
 
@@ -64,12 +86,13 @@ final class OverlayHost: NSView {
   private func commonInit() {
     cachedDanmakuImages.totalCostLimit = 192 * 1024 * 1024
     cachedDanmakuImages.countLimit = 2048
+    cachedMeasurements.countLimit = 16384
     if let renderer = OverlayMetalRenderer() {
       metalRenderer = renderer
       wantsLayer = true
       layer = renderer.metalLayer
       // AppKit must never rasterize this view into a CPU backing store; frames
-      // are encoded directly to the CAMetalLayer drawables in renderFrame().
+      // are encoded directly to the CAMetalLayer drawables in runMetalPumpFrame().
       layerContentsRedrawPolicy = .never
       canDrawSubviewsIntoLayer = false
       updateMetalDrawableSize()
@@ -79,16 +102,16 @@ final class OverlayHost: NSView {
       layer?.isOpaque = false
       canDrawSubviewsIntoLayer = false
     }
+    updateSurfaceMetrics()
     // Overlay views must never steal events from Flutter's gesture detector.
   }
 
   override func layout() {
     super.layout()
+    updateSurfaceMetrics()
     if metalRenderer != nil {
       updateMetalDrawableSize()
-      if window != nil, !timeline.shouldAnimateDanmaku() {
-        renderFrame()
-      }
+      requestPump()
     } else {
       needsDisplay = true
     }
@@ -96,16 +119,24 @@ final class OverlayHost: NSView {
 
   override func viewDidChangeBackingProperties() {
     super.viewDidChangeBackingProperties()
-    if #available(macOS 14.0, *), displayLink != nil {
-      stopTimer()
-      updateTimer()
-    }
+    updateSurfaceMetrics()
     if metalRenderer != nil {
       updateMetalDrawableSize()
-      if window != nil { renderFrame() }
+      updateTimer()
+      requestPump()
     } else {
       needsDisplay = true
     }
+  }
+
+  private func updateSurfaceMetrics() {
+    let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1)
+    surfaceLock.lock()
+    surfaceWidth = bounds.width
+    surfaceHeight = bounds.height
+    surfaceScale = scale
+    surfaceAttached = window != nil
+    surfaceLock.unlock()
   }
 
   private func updateMetalDrawableSize() {
@@ -113,10 +144,19 @@ final class OverlayHost: NSView {
     let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1)
     let pixelWidth = max(1, Int((bounds.width * scale).rounded()))
     let pixelHeight = max(1, Int((bounds.height * scale).rounded()))
+    let size = CGSize(width: pixelWidth, height: pixelHeight)
+    let layer = metalRenderer.metalLayer
+    let scaleChanged = layer.contentsScale != scale
+    let sizeChanged = layer.drawableSize != size
+    guard scaleChanged || sizeChanged else { return }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    metalRenderer.metalLayer.contentsScale = scale
-    metalRenderer.metalLayer.drawableSize = CGSize(width: pixelWidth, height: pixelHeight)
+    if scaleChanged {
+      layer.contentsScale = scale
+    }
+    if sizeChanged {
+      layer.drawableSize = size
+    }
     CATransaction.commit()
   }
 
@@ -128,15 +168,39 @@ final class OverlayHost: NSView {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    if window == nil {
-      stopTimer()
-    } else {
+    if let window = window {
+      // Flutter's platform-view presenter can re-add the container on UI
+      // commits (including mouse-driven ones), re-running _setWindow: down the
+      // subtree even though the NSWindow never changes. Re-attaching to the
+      // same window must not stop/recreate the vsync pump, touch the Metal
+      // drawable pool, or force extra simulation steps off vsync.
+      if attachedWindow === window, !detachCleanupScheduled {
+        return
+      }
+      detachCleanupScheduled = false
+      attachedWindow = window
+      updateSurfaceMetrics()
       updateTimer()
-      updateMetalDrawableSize()
       if metalRenderer != nil {
-        renderFrame()
+        updateMetalDrawableSize()
+        requestPump()
       } else {
-        renderOrMarkDisplay()
+        needsDisplay = true
+      }
+    } else {
+      // Defer timer teardown to the next main-queue turn so synchronous
+      // remove/add re-parenting cycles within the same window never see a
+      // detached state and keep the running vsync pump alive.
+      guard !detachCleanupScheduled else { return }
+      detachCleanupScheduled = true
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.detachCleanupScheduled = false
+        if self.window == nil {
+          self.attachedWindow = nil
+          self.updateSurfaceMetrics()
+          self.stopTimer()
+        }
       }
     }
   }
@@ -146,15 +210,40 @@ final class OverlayHost: NSView {
     if #available(macOS 14.0, *) {
       (displayLink as? CADisplayLink)?.invalidate()
     }
+    stopBackgroundPump()
+    pumpLock.lock()
+    let rl = pumpRunLoop
+    pumpRunLoop = nil
+    pumpLock.unlock()
+    if let rl = rl {
+      CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue as CFString) {
+        CFRunLoopStop(rl)
+      }
+      CFRunLoopWakeUp(rl)
+    }
   }
 
-  /// Schedules a display around the next frame while there is animated content.
+  /// Schedules a draw around the next frame while there is animated content.
+  /// Safe to call from any thread.
   func refresh() {
+    if Thread.isMainThread {
+      refreshOnMain()
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        self?.refreshOnMain()
+      }
+    }
+  }
+
+  private func refreshOnMain() {
     updateTimer()
-    // While danmaku animation is running on the display link, redraw on the
-    // next vsync instead of also forcing an immediate draw on every batch/clock
-    // push from Dart. Non-animating updates (paused/seek/visible toggle/subtitle
-    // change) render immediately.
+    if metalRenderer != nil {
+      requestPump()
+      return
+    }
+    // CPU fallback: while danmaku animation is running on the main display
+    // link, redraw on the next vsync instead of forcing an immediate draw on
+    // every batch/clock push from Dart. Non-animating updates render immediately.
     let shouldAnimate = timeline.shouldAnimateDanmaku()
     let linkActive = if #available(macOS 14.0, *) {
       displayLink != nil
@@ -162,25 +251,36 @@ final class OverlayHost: NSView {
       displayTimer != nil
     }
     if !(shouldAnimate && linkActive && window != nil) {
-      renderOrMarkDisplay()
-    }
-  }
-
-  private func renderOrMarkDisplay() {
-    if metalRenderer != nil {
-      renderFrame()
-    } else {
       needsDisplay = true
     }
   }
 
   private func updateTimer() {
-    // Subtitle text changes already push `refresh()`; only danmaku advances
-    // continuously between pushes. Avoid a permanent redraw loop for static
-    // subtitles.
+    guard Thread.isMainThread else {
+      DispatchQueue.main.async { [weak self] in self?.updateTimer() }
+      return
+    }
+    if metalRenderer != nil {
+      // Metal path never uses a main-thread display link; keep any stale CPU
+      // link cleaned up and run the background vsync pump while animating.
+      displayTimer?.invalidate()
+      displayTimer = nil
+      if #available(macOS 14.0, *) {
+        (displayLink as? CADisplayLink)?.invalidate()
+        displayLink = nil
+      }
+      if timeline.shouldAnimateDanmaku(), window != nil {
+        startBackgroundPump(screen: window?.screen ?? NSScreen.main)
+      } else {
+        stopBackgroundPump()
+      }
+      return
+    }
+
+    // CPU fallback: main-thread display link / timer drives setNeedsDisplay.
     let shouldAnimate = timeline.shouldAnimateDanmaku()
     guard shouldAnimate, window != nil else {
-      stopTimer()
+      stopMainTimer()
       return
     }
     if #available(macOS 14.0, *) {
@@ -191,7 +291,7 @@ final class OverlayHost: NSView {
       if displayLink == nil {
         let link = self.displayLink(
           target: self,
-          selector: #selector(handleDisplayLinkTick(_:))
+          selector: #selector(handleMainDisplayLinkTick(_:))
         )
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -199,7 +299,7 @@ final class OverlayHost: NSView {
     } else if displayTimer == nil {
       let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
         guard let self = self else { return }
-        self.handleFrameTick()
+        self.handleMainFrameTick()
       }
       RunLoop.main.add(timer, forMode: .common)
       displayTimer = timer
@@ -207,20 +307,19 @@ final class OverlayHost: NSView {
   }
 
   @available(macOS 14.0, *)
-  @objc private func handleDisplayLinkTick(_ link: CADisplayLink) {
-    _ = link
-    handleFrameTick()
+  @objc private func handleMainDisplayLinkTick(_ link: CADisplayLink) {
+    handleMainFrameTick()
   }
 
-  private func handleFrameTick() {
+  private func handleMainFrameTick() {
     guard timeline.shouldAnimateDanmaku() else {
-      stopTimer()
-      renderOrMarkDisplay()
+      stopMainTimer()
+      needsDisplay = true
       return
     }
-    // drawDanmaku/renderFrame steps the simulation once per painted frame. Only
-    // step here while opacity == 0 skips painting so positions and static
-    // lifetimes still track effective wall-clock time.
+    // drawDanmakuCPU steps the simulation once per painted frame. Only step
+    // here while opacity == 0 skips painting so positions and static lifetimes
+    // still track effective wall-clock time.
     if timeline.options.opacity <= 0, bounds.width > 0, bounds.height > 0 {
       timeline.advanceDanmakuFrame(
         visibleRect: CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height),
@@ -228,10 +327,10 @@ final class OverlayHost: NSView {
         measure: danmakuMeasure
       )
     }
-    renderOrMarkDisplay()
+    needsDisplay = true
   }
 
-  private func stopTimer() {
+  private func stopMainTimer() {
     displayTimer?.invalidate()
     displayTimer = nil
     if #available(macOS 14.0, *) {
@@ -240,9 +339,125 @@ final class OverlayHost: NSView {
     }
   }
 
+  private func stopTimer() {
+    stopMainTimer()
+    stopBackgroundPump()
+  }
+
+  // MARK: - Background vsync pump (Metal)
+
+  private lazy var pumpTickTarget = OverlayPumpTickTarget(host: self)
+
+  private func ensurePumpRunLoop() -> CFRunLoop? {
+    pumpLock.lock()
+    if let rl = pumpRunLoop {
+      pumpLock.unlock()
+      return rl
+    }
+    if pumpThread != nil {
+      pumpLock.unlock()
+      return nil
+    }
+    let sem = DispatchSemaphore(value: 0)
+    let thread = Thread { [weak self] in
+      let rl = RunLoop.current.getCFRunLoop()
+      let port = NSMachPort()
+      RunLoop.current.add(port, forMode: .common)
+      if let self = self {
+        self.pumpLock.lock()
+        self.pumpRunLoop = rl
+        self.pumpLock.unlock()
+      }
+      sem.signal()
+      RunLoop.current.run()
+    }
+    thread.name = "media-kit.overlay.danmaku-vsync"
+    thread.qualityOfService = .userInteractive
+    pumpThread = thread
+    pumpLock.unlock()
+    thread.start()
+    sem.wait()
+    pumpLock.lock()
+    defer { pumpLock.unlock() }
+    return pumpRunLoop
+  }
+
+  private func startBackgroundPump(screen: NSScreen?) {
+    guard let rl = ensurePumpRunLoop() else { return }
+    pumpLock.lock()
+    if (pumpDisplayLink != nil || pumpTimer != nil), pumpScreen === screen {
+      pumpLock.unlock()
+      return
+    }
+    let oldLink = pumpDisplayLink
+    let oldTimer = pumpTimer
+    if #available(macOS 14.0, *), let screen = screen {
+      let link = screen.displayLink(
+        target: pumpTickTarget,
+        selector: #selector(OverlayPumpTickTarget.handleDisplayLink(_:))
+      )
+      pumpDisplayLink = link
+      pumpTimer = nil
+      pumpScreen = screen
+      pumpLock.unlock()
+      CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue as CFString) {
+        oldTimer?.invalidate()
+        (oldLink as? CADisplayLink)?.invalidate()
+        link.add(to: RunLoop.current, forMode: .common)
+      }
+    } else {
+      let timer = Timer(
+        timeInterval: 1.0 / 60.0,
+        target: pumpTickTarget,
+        selector: #selector(OverlayPumpTickTarget.handleTimer(_:)),
+        userInfo: nil,
+        repeats: true
+      )
+      pumpTimer = timer
+      pumpDisplayLink = nil
+      pumpScreen = screen
+      pumpLock.unlock()
+      CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue as CFString) {
+        oldTimer?.invalidate()
+        if #available(macOS 14.0, *) {
+          (oldLink as? CADisplayLink)?.invalidate()
+        }
+        RunLoop.current.add(timer, forMode: .common)
+      }
+    }
+    CFRunLoopWakeUp(rl)
+  }
+
+  private func stopBackgroundPump(onlyIfNotAnimating: Bool = false) {
+    pumpLock.lock()
+    if onlyIfNotAnimating, timeline.shouldAnimateDanmaku() {
+      pumpLock.unlock()
+      return
+    }
+    guard pumpDisplayLink != nil || pumpTimer != nil else {
+      pumpLock.unlock()
+      return
+    }
+    let link = pumpDisplayLink
+    let timer = pumpTimer
+    pumpDisplayLink = nil
+    pumpTimer = nil
+    pumpScreen = nil
+    let rl = pumpRunLoop
+    pumpLock.unlock()
+    guard let rl = rl else { return }
+    CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue as CFString) {
+      timer?.invalidate()
+      if #available(macOS 14.0, *) {
+        (link as? CADisplayLink)?.invalidate()
+      }
+    }
+    CFRunLoopWakeUp(rl)
+  }
+
   override func draw(_ dirtyRect: NSRect) {
     if metalRenderer != nil {
-      // CAMetalLayer drawables are presented explicitly by renderFrame().
+      // CAMetalLayer drawables are presented explicitly by runMetalPumpFrame().
       return
     }
     _ = dirtyRect
@@ -262,7 +477,9 @@ final class OverlayHost: NSView {
     drawDanmakuCPU(context: context, area: danmakuArea)
     drawSubtitleCPU(context: context, visibleRect: visibleRect)
 
+    perfLock.lock()
     recordDrawStats(costMs: (CFAbsoluteTimeGetCurrent() - start) * 1000.0, quads: 0)
+    perfLock.unlock()
   }
 
   private func recordDrawStats(costMs: Double, quads: Int) {
@@ -323,37 +540,74 @@ final class OverlayHost: NSView {
 
   // MARK: - Metal rendering
 
-  // Background Metal render pump: the main thread only advances simulation and
-  // snapshots lightweight quad specs; a serial render queue blocks on
-  // nextDrawable() and encodes/presents off-main-thread. Unstarted intermediate
-  // batches are coalesced so the GPU never presents stale positions.
+  // All Metal-path simulation stepping, quad building, texture uploads,
+  // nextDrawable() and command encoding run serially on renderQueue. The
+  // vsync source fires on a dedicated background RunLoop and only coalesces a
+  // pump request onto renderQueue, so main-thread AppKit/Flutter commits never
+  // delay danmaku simulation or presentation.
   private let renderQueue = DispatchQueue(label: "com.alexmercerind.media_kit_video.composition.danmaku")
-  private let renderInboxLock = NSLock()
-  private var pendingSpecs: [OverlayQuadSpec]?
-  private var pendingAreaWidth: Float = 1
-  private var pendingAreaHeight: Float = 1
-  private var renderScheduled = false
+  private let pumpLock = NSLock()
+  private var pumpThread: Thread?
+  private var pumpRunLoop: CFRunLoop?
+  private var pumpDisplayLink: AnyObject?
+  private var pumpTimer: Timer?
+  private weak var pumpScreen: NSScreen?
+
+  private let pumpRequestLock = NSLock()
+  private var pumpRequested = false
   private let perfLock = NSLock()
   private var cachedSubtitleKey: String = ""
   private var cachedSubtitleTexture: MTLTexture?
   private var cachedSubtitleRect: CGRect = .zero
 
-  private func renderFrame() {
-    guard let renderer = metalRenderer, bounds.width > 0, bounds.height > 0 else { return }
-    updateMetalDrawableSize()
+  fileprivate func requestPump() {
+    guard metalRenderer != nil else { return }
+    pumpRequestLock.lock()
+    if pumpRequested {
+      pumpRequestLock.unlock()
+      return
+    }
+    pumpRequested = true
+    pumpRequestLock.unlock()
+    renderQueue.async { [weak self] in
+      self?.runMetalPumpFrame()
+    }
+  }
 
-    let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1)
-    let areaW = Float(bounds.width)
-    let areaH = Float(bounds.height)
+  private func runMetalPumpFrame() {
+    pumpRequestLock.lock()
+    pumpRequested = false
+    pumpRequestLock.unlock()
+
+    guard let renderer = metalRenderer else { return }
+    surfaceLock.lock()
+    let width = surfaceWidth
+    let height = surfaceHeight
+    let scale = surfaceScale
+    let attached = surfaceAttached
+    let visibleRect = surfaceGeometry.visibleRect
+    surfaceLock.unlock()
+    guard attached, width > 0, height > 0 else { return }
+
+    let areaW = Float(width)
+    let areaH = Float(height)
+    let areaRect = CGRect(x: 0, y: 0, width: width, height: height)
+
+    let waitStart = CFAbsoluteTimeGetCurrent()
+    guard let drawable = renderer.metalLayer.nextDrawable() else { return }
+    let drawableWaitMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0
+
+    // Sample simulation time after nextDrawable() so any drawable wait never
+    // shifts the wall-clock timestamp used for danmaku positions.
+    let now = ClockAnchor.now()
     var specs: [OverlayQuadSpec] = []
-
-    // Danmaku quads over the whole viewport (same as the Flutter overlay).
     let options = timeline.options
     if options.visible {
       let opacity = Float(max(0.0, min(1.0, options.opacity)))
       if opacity > 0 {
         let placements = timeline.activeDanmaku(
-          visibleRect: CGRect(x: 0, y: 0, width: CGFloat(areaW), height: CGFloat(areaH)),
+          visibleRect: areaRect,
+          at: now,
           measure: danmakuMeasure
         )
         specs.reserveCapacity(placements.count + 1)
@@ -373,62 +627,44 @@ final class OverlayHost: NSView {
             opacity: opacity
           ))
         }
+      } else {
+        timeline.advanceDanmakuFrame(
+          visibleRect: areaRect,
+          at: now,
+          measure: danmakuMeasure
+        )
       }
     }
 
     // Subtitle quad (cached texture; re-rasterized only when text/layout changes).
-    if let sub = subtitleMetalItem(loader: renderer.textureLoader, scale: scale) {
+    if let sub = subtitleMetalItem(
+      loader: renderer.textureLoader,
+      scale: scale,
+      areaWidth: width,
+      areaHeight: height,
+      visibleRect: visibleRect
+    ) {
       specs.append(OverlayQuadSpec(texture: sub.texture, rect: sub.rect, opacity: 1.0))
     }
 
-    renderInboxLock.lock()
-    pendingSpecs = specs
-    pendingAreaWidth = areaW
-    pendingAreaHeight = areaH
-    let needsSchedule = !renderScheduled
-    if needsSchedule { renderScheduled = true }
-    renderInboxLock.unlock()
+    let encodeStart = CFAbsoluteTimeGetCurrent()
+    renderer.encodeAndPresent(specs: specs, areaWidth: areaW, areaHeight: areaH, drawable: drawable)
+    let encodeMs = (CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0
 
-    if needsSchedule {
-      renderQueue.async { [weak self] in
-        self?.drainRenderInbox()
-      }
-    }
-  }
+    perfLock.lock()
+    recordDrawStats(costMs: (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0, quads: specs.count)
+    perfTotalEncodeMs += encodeMs
+    perfMaxEncodeMs = max(perfMaxEncodeMs, encodeMs)
+    perfTotalDrawableWaitMs += drawableWaitMs
+    perfMaxDrawableWaitMs = max(perfMaxDrawableWaitMs, drawableWaitMs)
+    perfLock.unlock()
 
-  private func drainRenderInbox() {
-    guard let renderer = metalRenderer else { return }
-    while true {
-      renderInboxLock.lock()
-      guard let specs = pendingSpecs else {
-        renderScheduled = false
-        renderInboxLock.unlock()
-        return
-      }
-      let areaW = pendingAreaWidth
-      let areaH = pendingAreaHeight
-      pendingSpecs = nil
-      renderInboxLock.unlock()
-
-      let waitStart = CFAbsoluteTimeGetCurrent()
-      guard let drawable = renderer.metalLayer.nextDrawable() else { continue }
-      let drawableWaitMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0
-
-      let encodeStart = CFAbsoluteTimeGetCurrent()
-      renderer.encodeAndPresent(specs: specs, areaWidth: areaW, areaHeight: areaH, drawable: drawable)
-      let encodeMs = (CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0
-
-      perfLock.lock()
-      recordDrawStats(costMs: (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0, quads: specs.count)
-      perfTotalEncodeMs += encodeMs
-      perfMaxEncodeMs = max(perfMaxEncodeMs, encodeMs)
-      perfTotalDrawableWaitMs += drawableWaitMs
-      perfMaxDrawableWaitMs = max(perfMaxDrawableWaitMs, drawableWaitMs)
-      perfLock.unlock()
-    }
+    stopBackgroundPump(onlyIfNotAnimating: true)
   }
 
   private func metalTexture(for box: DanmakuBitmapBox, loader: MTKTextureLoader) -> MTLTexture? {
+    box.textureLock.lock()
+    defer { box.textureLock.unlock() }
     if let cached = box.metalTexture { return cached }
     let options: [MTKTextureLoader.Option: Any] = [
       .origin: MTKTextureLoader.Origin.topLeft.rawValue,
@@ -442,18 +678,21 @@ final class OverlayHost: NSView {
 
   private func subtitleMetalItem(
     loader: MTKTextureLoader,
-    scale: CGFloat
+    scale: CGFloat,
+    areaWidth: CGFloat,
+    areaHeight: CGFloat,
+    visibleRect: CGRect
   ) -> (texture: MTLTexture, rect: CGRect)? {
     let snapshot = timeline.subtitle
     guard snapshot.visible, snapshot.owner == "nativeText", !snapshot.lines.isEmpty else {
       cachedSubtitleKey = ""
       return nil
     }
-    let visible = geometry.visibleRect
+    let visible = visibleRect
     let useVisibleRect = visible.width > 1 && visible.height > 1
     let videoLeft = useVisibleRect ? visible.minX : 0
-    let videoWidth = useVisibleRect ? visible.width : bounds.width
-    let videoBottomFromTop = useVisibleRect ? visible.maxY : bounds.height
+    let videoWidth = useVisibleRect ? visible.width : areaWidth
+    let videoBottomFromTop = useVisibleRect ? visible.maxY : areaHeight
     let topBarHeight = useVisibleRect ? max(0, visible.minY) : 0
     let horizontalInset = CGFloat(snapshot.horizontalInset)
     // Distance from the bottom of the visible video rect to the bottom of the
@@ -617,6 +856,8 @@ final class OverlayHost: NSView {
   /// (semibold). Looking a family up by name alone yields the regular face,
   /// so resolve the semibold face through a weighted descriptor.
   private func danmakuFont(family: String, size: CGFloat) -> NSFont {
+    textWorkLock.lock()
+    defer { textWorkLock.unlock() }
     let key = "\(family)|\(size)"
     if let cached = cachedFonts[key] { return cached }
     let font: NSFont
@@ -644,8 +885,17 @@ final class OverlayHost: NSView {
   }
 
   private func danmakuGlyphHeight(family: String, fontSize: CGFloat) -> CGFloat {
+    textWorkLock.lock()
+    defer { textWorkLock.unlock() }
+    let key = "\(family)|\(fontSize)"
+    if let cached = cachedGlyphHeights[key] { return cached }
     let font = danmakuFont(family: family, size: fontSize)
-    return ("弹" as NSString).size(withAttributes: [.font: font]).height
+    let height = ("弹" as NSString).size(withAttributes: [.font: font]).height
+    if cachedGlyphHeights.count > 128 {
+      cachedGlyphHeights.removeAll(keepingCapacity: true)
+    }
+    cachedGlyphHeights[key] = height
+    return height
   }
 
   /// Rasterizes a danmaku once per (text, color, font, scale); Metal textures
@@ -658,6 +908,11 @@ final class OverlayHost: NSView {
     scale: CGFloat
   ) -> DanmakuBitmapBox? {
     let key = "\(family)|\(fontSize)|\(scale)|\(argb)|\(text)" as NSString
+    if let cached = cachedDanmakuImages.object(forKey: key) {
+      return cached
+    }
+    textWorkLock.lock()
+    defer { textWorkLock.unlock() }
     if let cached = cachedDanmakuImages.object(forKey: key) {
       return cached
     }
@@ -715,18 +970,23 @@ final class OverlayHost: NSView {
   private static let danmakuBitmapPadding: CGFloat = 2.0
 
   private func measure(_ text: String, family: String, fontSize: CGFloat) -> CGFloat {
-    let key = "\(family)|\(fontSize)|\(text)"
-    if let cached = cachedMeasurements[key] {
-      return cached
+    // NSCache evicts gradually under its count limit rather than flushing the
+    // whole dictionary (a full flush caused periodic miss-storm spikes once
+    // >4096 distinct danmaku strings were measured).
+    let key = "\(family)|\(fontSize)|\(text)" as NSString
+    if let cached = cachedMeasurements.object(forKey: key) {
+      return CGFloat(truncating: cached)
+    }
+    textWorkLock.lock()
+    defer { textWorkLock.unlock() }
+    if let cached = cachedMeasurements.object(forKey: key) {
+      return CGFloat(truncating: cached)
     }
     let attributes: [NSAttributedString.Key: Any] = [
       .font: danmakuFont(family: family, size: fontSize),
     ]
     let size = (text as NSString).size(withAttributes: attributes)
-    if cachedMeasurements.count > 4096 {
-      cachedMeasurements.removeAll(keepingCapacity: true)
-    }
-    cachedMeasurements[key] = size.width
+    cachedMeasurements.setObject(NSNumber(value: Double(size.width)), forKey: key)
     return size.width
   }
 }
@@ -905,11 +1165,31 @@ final class OverlayMetalRenderer {
 final class DanmakuBitmapBox {
   let image: CGImage
   let size: CGSize
+  let textureLock = NSLock()
   var metalTexture: MTLTexture?
 
   init(image: CGImage, size: CGSize) {
     self.image = image
     self.size = size
+  }
+}
+
+/// Weak-proxy target for the background vsync display link / timer so the
+/// RunLoop never retains `OverlayHost` and deinit cannot form a cycle.
+private final class OverlayPumpTickTarget: NSObject {
+  weak var host: OverlayHost?
+
+  init(host: OverlayHost) {
+    self.host = host
+  }
+
+  @available(macOS 14.0, *)
+  @objc func handleDisplayLink(_ link: CADisplayLink) {
+    host?.requestPump()
+  }
+
+  @objc func handleTimer(_ timer: Timer) {
+    host?.requestPump()
   }
 }
 

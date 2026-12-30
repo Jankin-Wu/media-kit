@@ -640,15 +640,18 @@ final class OverlayTimeline {
     var index = 0
     while index < active.count {
       var entry = active[index]
-      let measured = measure(entry.item.text, currentFamily, currentFontSize)
-      let boxWidth = measured.width + Self.strokeWidth
-      let glyphHeight = measured.height
-      let boxHeight = glyphHeight + Self.strokeWidth
-      entry.width = boxWidth
-      entry.height = boxHeight
-      entry.glyphHeight = glyphHeight
-      entry.fontSize = currentFontSize
-      entry.family = currentFamily
+      // Text width/height depend only on (text, fontSize, family), not on x or
+      // time. Reuse the cached size while the font settings are unchanged so a
+      // frame does not run N NSString/CoreText measurements for N active items.
+      if entry.fontSize != currentFontSize || entry.family != currentFamily || entry.width <= 0 {
+        let measured = measure(entry.item.text, currentFamily, currentFontSize)
+        entry.width = measured.width + Self.strokeWidth
+        entry.glyphHeight = measured.height
+        entry.height = entry.glyphHeight + Self.strokeWidth
+        entry.fontSize = currentFontSize
+        entry.family = currentFamily
+      }
+      let boxWidth = entry.width
 
       var remove = false
       switch entry.item.kind {
