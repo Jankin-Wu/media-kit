@@ -8,6 +8,7 @@
 #include "overlay_host_window.h"
 
 #include <algorithm>
+#include <dwmapi.h>
 #include <cmath>
 #include <mutex>
 
@@ -57,6 +58,11 @@ bool OverlayHostWindow::Initialize(HWND flutterRootHwnd,
   if (!hwnd_) {
     return false;
   }
+  // Explicitly request DWM rounded corners for the underlay popup. Relying on
+  // DWM's default policy can yield square corners when window styles change.
+  int cornerPref = 2;  // DWMWCP_ROUND
+  DwmSetWindowAttribute(hwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                        &cornerPref, sizeof(cornerPref));
 
   Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
   Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
@@ -80,6 +86,7 @@ void OverlayHostWindow::ClearHdrMetadata() {
           sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr));
     }
     hdrMetaActive_ = false;
+    hasLastHdrMeta_ = false;
   }
 }
 
@@ -170,8 +177,19 @@ bool OverlayHostWindow::ComputeClampedScreenRect(RECT* outRect) const {
   OffsetRect(&hostClient, hostOrigin.x, hostOrigin.y);
 
   RECT clamped{};
-  if (!IntersectRect(&clamped, &want, &hostClient) ||
-      IsRectEmpty(&clamped)) {
+  if (preferNativeViewRect_ && flutterViewHwnd_) {
+    // Use live native view window rect (physical pixels) so underlay placement
+    // never lags Dart's logical frame during modal drag or DPI transitions.
+    RECT viewRect{};
+    if (GetWindowRect(flutterViewHwnd_, &viewRect)) {
+      IntersectRect(&clamped, &viewRect, &hostClient);
+    } else {
+      IntersectRect(&clamped, &want, &hostClient);
+    }
+  } else if (!IntersectRect(&clamped, &want, &hostClient)) {
+    return false;
+  }
+  if (IsRectEmpty(&clamped)) {
     return false;
   }
   *outRect = clamped;
@@ -197,6 +215,14 @@ void OverlayHostWindow::ApplyPlacement() {
         !lastPlacedValid_ || !EqualRect(&lastPlacedRect_, &screenRect);
     const bool zDrifted = !isBelowHostZOrder();
     if (posChanged || zDrifted) {
+      int cpPref = 2;  // DWMWCP_ROUND
+      DwmGetWindowAttribute(hwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                            &cpPref, sizeof(cpPref));
+      if (cpPref != 2) {
+        int roundPref = 2;
+        DwmSetWindowAttribute(hwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                              &roundPref, sizeof(roundPref));
+      }
       SetWindowPos(hwnd_, flutterRootHwnd_, screenRect.left, screenRect.top,
                    screenRect.right - screenRect.left,
                    screenRect.bottom - screenRect.top,
@@ -241,21 +267,28 @@ bool OverlayHostWindow::ApplyFrameAndScale(
     DXGI_COLOR_SPACE_TYPE videoColorSpace,
     bool wantVisible,
     bool* outResized,
-    const HdrOutputMetadata* hdrMeta) {
+    const HdrOutputMetadata* hdrMeta,
+    bool preferNativeViewRect) {
   if (!initialized_ || !hwnd_) {
     return false;
   }
   const double scale = backingScale > 0 ? backingScale : 1.0;
   const double logicalW = std::max(1.0, frameDipsInView.width);
   const double logicalH = std::max(1.0, frameDipsInView.height);
-  const uint32_t newPixelW = std::max(
-      1u, static_cast<uint32_t>(std::lround(logicalW * scale)));
-  const uint32_t newPixelH = std::max(
-      1u, static_cast<uint32_t>(std::lround(logicalH * scale)));
-
   scale_ = scale;
   frameDipsInView_ = frameDipsInView;
   wantVisible_ = wantVisible;
+  preferNativeViewRect_ = preferNativeViewRect;
+
+  uint32_t newPixelW = std::max(
+      1u, static_cast<uint32_t>(std::lround(logicalW * scale)));
+  uint32_t newPixelH = std::max(
+      1u, static_cast<uint32_t>(std::lround(logicalH * scale)));
+  RECT placedRect{};
+  if (ComputeClampedScreenRect(&placedRect)) {
+    newPixelW = static_cast<uint32_t>(std::max<LONG>(1, placedRect.right - placedRect.left));
+    newPixelH = static_cast<uint32_t>(std::max<LONG>(1, placedRect.bottom - placedRect.top));
+  }
 
   HdrOutputMetadata meta;
   if (hdrMeta) {
@@ -345,6 +378,8 @@ bool OverlayHostWindow::CreateVideoSwapChain(uint32_t pixelWidth,
     return false;
   }
   currentVideoFormat_ = videoFormat;
+  hasAppliedColorSpace_ = false;
+  hasLastHdrMeta_ = false;
   return EnsureBackBufferRtv();
 }
 
@@ -361,6 +396,8 @@ bool OverlayHostWindow::ResizeVideoSwapChain(uint32_t pixelWidth,
     return CreateVideoSwapChain(pixelWidth, pixelHeight, videoFormat);
   }
   currentVideoFormat_ = videoFormat;
+  hasAppliedColorSpace_ = false;
+  hasLastHdrMeta_ = false;
   return EnsureBackBufferRtv();
 }
 
@@ -375,37 +412,53 @@ bool OverlayHostWindow::ApplyColorSpaceAndMetadata(
   if (FAILED(videoSwapChain_->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
     return false;
   }
-  UINT support = 0;
-  checkColorSpaceHr_ = static_cast<long>(
-      sc3->CheckColorSpaceSupport(videoColorSpace, &support));
-  checkColorSpaceSupport_ = support;
-  const HRESULT sr = sc3->SetColorSpace1(videoColorSpace);
-  colorSpaceHr_ = static_cast<long>(sr);
-  if (SUCCEEDED(sr)) {
+  HRESULT sr = S_OK;
+  if (!hasAppliedColorSpace_ || currentVideoColorSpace_ != videoColorSpace) {
+    UINT support = 0;
+    checkColorSpaceHr_ = static_cast<long>(
+        sc3->CheckColorSpaceSupport(videoColorSpace, &support));
+    checkColorSpaceSupport_ = support;
+    sr = sc3->SetColorSpace1(videoColorSpace);
+    colorSpaceHr_ = static_cast<long>(sr);
+    if (SUCCEEDED(sr)) {
+      appliedColorSpace_ = static_cast<long>(videoColorSpace);
+      currentVideoColorSpace_ = videoColorSpace;
+      hasAppliedColorSpace_ = true;
+    }
+  } else {
+    sr = (colorSpaceHr_ == 0) ? S_OK : S_FALSE;
     appliedColorSpace_ = static_cast<long>(videoColorSpace);
-    currentVideoColorSpace_ = videoColorSpace;
   }
 
   Microsoft::WRL::ComPtr<IDXGISwapChain4> sc4;
   if (SUCCEEDED(videoSwapChain_->QueryInterface(IID_PPV_ARGS(&sc4))) && sc4) {
     if (isHdr) {
-      DXGI_HDR_METADATA_HDR10 meta{};
-      meta.RedPrimary[0] = 35400;
-      meta.RedPrimary[1] = 14600;
-      meta.GreenPrimary[0] = 8500;
-      meta.GreenPrimary[1] = 39850;
-      meta.BluePrimary[0] = 6550;
-      meta.BluePrimary[1] = 2300;
-      meta.WhitePoint[0] = 15635;
-      meta.WhitePoint[1] = 16450;
-      meta.MaxMasteringLuminance = hdrMeta.maxMasteringLuminance;
-      meta.MinMasteringLuminance = hdrMeta.minMasteringLuminance;
-      meta.MaxContentLightLevel = hdrMeta.maxCll;
-      meta.MaxFrameAverageLightLevel = hdrMeta.maxFall;
-      hdrMetaSetHr_ = static_cast<long>(
-          sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta),
-                              &meta));
-      hdrMetaActive_ = hdrMetaSetHr_ == 0;
+      const bool metaChanged = !hasLastHdrMeta_ ||
+          lastHdrMeta_.maxMasteringLuminance != hdrMeta.maxMasteringLuminance ||
+          lastHdrMeta_.minMasteringLuminance != hdrMeta.minMasteringLuminance ||
+          lastHdrMeta_.maxCll != hdrMeta.maxCll ||
+          lastHdrMeta_.maxFall != hdrMeta.maxFall;
+      if (!hdrMetaActive_ || metaChanged) {
+        DXGI_HDR_METADATA_HDR10 meta{};
+        meta.RedPrimary[0] = 35400;
+        meta.RedPrimary[1] = 14600;
+        meta.GreenPrimary[0] = 8500;
+        meta.GreenPrimary[1] = 39850;
+        meta.BluePrimary[0] = 6550;
+        meta.BluePrimary[1] = 2300;
+        meta.WhitePoint[0] = 15635;
+        meta.WhitePoint[1] = 16450;
+        meta.MaxMasteringLuminance = hdrMeta.maxMasteringLuminance;
+        meta.MinMasteringLuminance = hdrMeta.minMasteringLuminance;
+        meta.MaxContentLightLevel = hdrMeta.maxCll;
+        meta.MaxFrameAverageLightLevel = hdrMeta.maxFall;
+        hdrMetaSetHr_ = static_cast<long>(
+            sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta),
+                                &meta));
+        hdrMetaActive_ = hdrMetaSetHr_ == 0;
+        lastHdrMeta_ = hdrMeta;
+        hasLastHdrMeta_ = true;
+      }
     } else if (hdrMetaActive_) {
       ClearHdrMetadata();
     }

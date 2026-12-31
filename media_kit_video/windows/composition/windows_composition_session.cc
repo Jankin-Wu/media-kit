@@ -661,7 +661,7 @@ void WindowsCompositionSession::ApplyColorOnMainThread(bool force) {
   ok = SetMpvStringProp(mpv_, "target-prim", cfg.targetPrimaries) && ok;
   ok = SetMpvStringProp(mpv_, "target-trc", cfg.targetTransfer) && ok;
   SetMpvStringProp(mpv_, "target-peak", cfg.targetPeak);
-  SetMpvStringProp(mpv_, "tone-mapping", cfg.pqOutput ? "clip" : "auto");
+  SetMpvStringProp(mpv_, "tone-mapping", cfg.pqOutput ? "bt.2390" : "auto");
   SetMpvStringProp(mpv_, "tone-mapping-param", "default");
 
   {
@@ -878,10 +878,12 @@ Map WindowsCompositionSession::diagnosticsMap() const {
   info[Value("viewportWidth")] = Value(logicalW);
   info[Value("viewportHeight")] = Value(logicalH);
   info[Value("backingScale")] = Value(scale);
-  info[Value("pixelWidth")] =
-      MakeInt(static_cast<int64_t>(std::lround(logicalW * scale)));
-  info[Value("pixelHeight")] =
-      MakeInt(static_cast<int64_t>(std::lround(logicalH * scale)));
+  info[Value("pixelWidth")] = MakeInt(static_cast<int64_t>(
+      hostWindow_ ? hostWindow_->pixelWidth()
+                  : static_cast<uint32_t>(std::lround(logicalW * scale))));
+  info[Value("pixelHeight")] = MakeInt(static_cast<int64_t>(
+      hostWindow_ ? hostWindow_->pixelHeight()
+                  : static_cast<uint32_t>(std::lround(logicalH * scale))));
   info[Value("overlayOwner")] = Value(overlayOwner_);
   info[Value("outputTransfer")] = Value(outputTransfer_);
   info[Value("appliedColorRevision")] = MakeInt(appliedColorRevision_);
@@ -1346,6 +1348,11 @@ void WindowsCompositionSession::RenderThreadMain() {
       outTransfer = outputTransfer_;
       visibleRectForSubtitle = geometry_.visibleRect;
     }
+    bool preferNativeViewRect = false;
+    {
+      std::lock_guard<std::mutex> lock(stateMutex_);
+      preferNativeViewRect = !aspectOverride_.has_value();
+    }
 
     // Detect monitor move or Windows HDR toggle (ColorSpace change) promptly
     // and re-apply mpv target-trc/target-peak + swapchain PQ state.
@@ -1357,9 +1364,11 @@ void WindowsCompositionSession::RenderThreadMain() {
       int peakNits = 0;
       QueryDisplayCapability(true, &hasAc, &peakNits);
       const int64_t cs = lastDisplayColorSpace_.load();
-      if (hmon != lastQueriedHmon_ || cs != lastQueriedMonitorCs_) {
+      if (hmon != lastQueriedHmon_ || cs != lastQueriedMonitorCs_ ||
+          peakNits != lastQueriedPeakNits_) {
         lastQueriedHmon_ = hmon;
         lastQueriedMonitorCs_ = cs;
+        lastQueriedPeakNits_ = peakNits;
         ApplyColorOnMainThread(true);
         std::lock_guard<std::mutex> lock(stateMutex_);
         outTransfer = outputTransfer_;
@@ -1367,10 +1376,6 @@ void WindowsCompositionSession::RenderThreadMain() {
       }
     }
 
-    const uint32_t pixelW =
-        std::max(1u, static_cast<uint32_t>(std::lround(logicalW * scale)));
-    const uint32_t pixelH =
-        std::max(1u, static_cast<uint32_t>(std::lround(logicalH * scale)));
     const bool isPQ = (outTransfer == "pq");
     const DXGI_FORMAT videoFormat =
         isPQ ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1394,12 +1399,30 @@ void WindowsCompositionSession::RenderThreadMain() {
       hdrMeta.minMasteringLuminance = static_cast<uint32_t>(
           std::max(0.0, std::min(1000000.0,
                                  static_cast<double>(dispMinLum) * 10000.0)));
+      const int dispPeak = dispMaxLum > 0.0f
+                               ? static_cast<int>(std::lround(dispMaxLum))
+                               : 0;
+      // Since mpv tone-maps PQ output to target-peak (display peak when known),
+      // describe the post-tonemap signal to DWM rather than advertising raw
+      // source mastering/CLL values that exceed the display peak.
+      if (dispPeak > 0) {
+        const uint32_t mappedMax = streamLum > 0
+                                       ? static_cast<uint32_t>(std::min(streamLum, dispPeak))
+                                       : static_cast<uint32_t>(dispPeak);
+        hdrMeta.maxMasteringLuminance = std::max<uint32_t>(1u, mappedMax);
+      }
       const int cll = streamMaxCll_.load();
+      const uint32_t cllCap = dispPeak > 0 ? static_cast<uint32_t>(dispPeak) : 65535u;
+      uint32_t outCll = cll > 0
+                            ? static_cast<uint32_t>(std::min(65535, cll))
+                            : std::min<uint32_t>(cllCap, 1000u);
+      outCll = std::max<uint32_t>(1u, std::min(outCll, cllCap));
+      hdrMeta.maxCll = static_cast<uint16_t>(std::min<uint32_t>(65535u, outCll));
       const int fall = streamMaxFall_.load();
-      hdrMeta.maxCll =
-          static_cast<uint16_t>(cll > 0 ? std::min(65535, cll) : 1000);
-      hdrMeta.maxFall =
-          static_cast<uint16_t>(fall > 0 ? std::min(65535, fall) : 400);
+      hdrMeta.maxFall = static_cast<uint16_t>(
+          fall > 0 ? std::min<uint32_t>(hdrMeta.maxCll,
+                                        static_cast<uint32_t>(std::min(65535, fall)))
+                   : 0);
     }
 
     bool hostResized = false;
@@ -1408,9 +1431,12 @@ void WindowsCompositionSession::RenderThreadMain() {
         (videoEverRendered || overlayWindowVisible_.load());
     if (!hostWindow_->ApplyFrameAndScale(frameDips, scale, videoFormat,
                                          videoColorSpace, wantHostVisible,
-                                         &hostResized, &hdrMeta)) {
+                                         &hostResized, &hdrMeta,
+                                         preferNativeViewRect)) {
       continue;
     }
+    const uint32_t pixelW = std::max(1u, hostWindow_->pixelWidth());
+    const uint32_t pixelH = std::max(1u, hostWindow_->pixelHeight());
 
     if (!EnsureVideoTexture(pixelW, pixelH, videoFormat)) {
       continue;

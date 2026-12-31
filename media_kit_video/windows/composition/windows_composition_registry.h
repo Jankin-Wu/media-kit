@@ -177,6 +177,8 @@ class WindowsCompositionRegistry
   bool accentLastSetOk_ = false;
   int originalBackdropType_ = 0;
   bool originalBackdropTypeSaved_ = false;
+  int originalCornerPref_ = 0;
+  bool originalCornerPrefSaved_ = false;
   std::atomic<bool> destroyed_{false};
 };
 

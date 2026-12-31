@@ -26,8 +26,8 @@ namespace composition {
 struct HdrOutputMetadata {
   uint32_t maxMasteringLuminance = 1000;
   uint32_t minMasteringLuminance = 0;
-  uint16_t maxCll = 1000;
-  uint16_t maxFall = 400;
+  uint16_t maxCll = 0;
+  uint16_t maxFall = 0;
 };
 
 // Top-level WS_POPUP underlay HWND placed directly below the app's top-level
@@ -47,6 +47,8 @@ class OverlayHostWindow {
 
   HWND hwnd() const { return hwnd_; }
   IDXGISwapChain1* videoSwapChain() const { return videoSwapChain_.Get(); }
+  uint32_t pixelWidth() const { return pixelWidth_; }
+  uint32_t pixelHeight() const { return pixelHeight_; }
   ID3D11RenderTargetView* backBufferRtv() const { return videoRtv_.Get(); }
 
   // Updates logical frame (DIPs within Flutter view client), backing scale,
@@ -57,7 +59,8 @@ class OverlayHostWindow {
                           DXGI_COLOR_SPACE_TYPE videoColorSpace,
                           bool wantVisible,
                           bool* outResized,
-                          const HdrOutputMetadata* hdrMeta = nullptr);
+                          const HdrOutputMetadata* hdrMeta = nullptr,
+                          bool preferNativeViewRect = false);
 
   // Re-asserts Z-order below host root and visibility (minimize/show/rect).
   // Safe to call frequently from the render thread.
@@ -126,6 +129,7 @@ class OverlayHostWindow {
   Rect frameDipsInView_{0, 0, 0, 0};
   double scale_ = 1.0;
   bool wantVisible_ = false;
+  bool preferNativeViewRect_ = false;
   DXGI_FORMAT currentVideoFormat_ = DXGI_FORMAT_UNKNOWN;
   DXGI_COLOR_SPACE_TYPE currentVideoColorSpace_ = DXGI_COLOR_SPACE_CUSTOM;
   std::atomic<long> colorSpaceHr_{0};
@@ -136,6 +140,9 @@ class OverlayHostWindow {
   std::atomic<long> presentHr_{0};
   std::atomic<long> appliedColorSpace_{-1};
   bool hdrMetaActive_ = false;
+  bool hasAppliedColorSpace_ = false;
+  HdrOutputMetadata lastHdrMeta_{0, 0, 0, 0};
+  bool hasLastHdrMeta_ = false;
   bool initialized_ = false;
   RECT lastPlacedRect_{0, 0, 0, 0};
   bool lastPlacedValid_ = false;

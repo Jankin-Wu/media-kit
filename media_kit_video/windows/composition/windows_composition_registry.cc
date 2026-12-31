@@ -1157,6 +1157,18 @@ void WindowsCompositionRegistry::ApplyRootAccent(bool transparent) {
       DWORD backdrop = 0;  // DWMSBT_NONE
       DwmSetWindowAttribute(rootHwnd_, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */,
                             &backdrop, sizeof(backdrop));
+      if (!originalCornerPrefSaved_) {
+        DWORD cp = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(
+                rootHwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cp,
+                sizeof(cp)))) {
+          originalCornerPref_ = static_cast<int>(cp);
+          originalCornerPrefSaved_ = true;
+        }
+      }
+      int roundCorner = 2;  // DWMWCP_ROUND
+      DwmSetWindowAttribute(rootHwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                            &roundCorner, sizeof(roundCorner));
       // Do not send SWP_FRAMECHANGED here: re-framing top-level non-client
       // metrics breaks the DWM glass/accent transparency on Flutter's window.
       RedrawWindow(rootHwnd_, nullptr, nullptr,
@@ -1173,6 +1185,11 @@ void WindowsCompositionRegistry::ApplyRootAccent(bool transparent) {
           originalBackdropTypeSaved_ ? originalBackdropType_ : 0);
       DwmSetWindowAttribute(rootHwnd_, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */,
                             &backdrop, sizeof(backdrop));
+      if (originalCornerPrefSaved_) {
+        int cp = originalCornerPref_;
+        DwmSetWindowAttribute(rootHwnd_, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                              &cp, sizeof(cp));
+      }
       RedrawWindow(rootHwnd_, nullptr, nullptr,
                    RDW_INVALIDATE | RDW_FRAME | RDW_NOCHILDREN);
     }

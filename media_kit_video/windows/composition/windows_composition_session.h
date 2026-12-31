@@ -305,6 +305,7 @@ class WindowsCompositionSession
   std::mutex displayQueryMutex_;
   HMONITOR lastQueriedHmon_ = nullptr;  // Render thread only.
   int64_t lastQueriedMonitorCs_ = -1;  // Render thread only.
+  int lastQueriedPeakNits_ = 0;       // Render thread only.
 };
 
 }  // namespace composition
