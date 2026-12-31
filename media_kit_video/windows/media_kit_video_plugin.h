@@ -12,9 +12,11 @@
 #include <flutter/plugin_registrar_windows.h>
 #include <Windows.h>
 #include <functional>
+#include <memory>
 #include <queue>
 #include <mutex>
 
+#include "composition/windows_composition_registry.h"
 #include "video_output_manager.h"
 
 namespace media_kit_video {
@@ -45,6 +47,8 @@ class MediaKitVideoPlugin : public flutter::Plugin {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_ =
       nullptr;
   std::unique_ptr<VideoOutputManager> video_output_manager_ = nullptr;
+  std::shared_ptr<composition::WindowsCompositionRegistry>
+      composition_registry_ = nullptr;
   HWND flutter_window_ = nullptr;
   WNDPROC original_window_proc_ = nullptr;
   std::queue<std::function<void()>> main_thread_tasks_;

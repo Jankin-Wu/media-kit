@@ -37,9 +37,16 @@ MediaKitVideoPlugin::MediaKitVideoPlugin(
   channel_->SetMethodCallHandler([&](const auto& call, auto result) {
     HandleMethodCall(call, std::move(result));
   });
+
+  if (flutter_window_) {
+    composition_registry_ =
+        std::make_shared<composition::WindowsCompositionRegistry>(registrar_);
+    composition_registry_->RegisterChannels();
+  }
 }
 
 MediaKitVideoPlugin::~MediaKitVideoPlugin() {
+  composition_registry_.reset();
   if (flutter_window_ && original_window_proc_) {
     ::SetWindowLongPtr(flutter_window_, GWLP_WNDPROC,
                        reinterpret_cast<LONG_PTR>(original_window_proc_));
@@ -175,8 +182,17 @@ void MediaKitVideoPlugin::HandleMethodCall(
     auto handle =
         std::get<std::string>(arguments[flutter::EncodableValue("handle")]);
     auto handle_value = static_cast<int64_t>(std::stoll(handle.c_str()));
-    video_output_manager_->Dispose(handle_value);
-    result->Success(flutter::EncodableValue(std::monostate{}));
+    // Reply only after the native VideoOutput (and its mpv render context)
+    // has finished being destroyed. Callers (Player.dispose) await this
+    // method channel call before scheduling mpv_terminate_destroy().
+    auto shared_result = std::make_shared<
+        std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>>(
+        std::move(result));
+    video_output_manager_->Dispose(handle_value, [this, shared_result]() {
+      RunOnMainThread([shared_result]() {
+        (*shared_result)->Success(flutter::EncodableValue(std::monostate{}));
+      });
+    });
   } else if (method_call.method_name().compare("VideoOutputManager.SetSize") ==
              0) {
     auto arguments = std::get<flutter::EncodableMap>(*method_call.arguments());

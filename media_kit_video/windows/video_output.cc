@@ -109,42 +109,56 @@ VideoOutput::VideoOutput(int64_t handle,
 
 VideoOutput::~VideoOutput() {
   destroyed_ = true;
-  auto promise = std::promise<void>();
+  auto cleanup_on_thread_pool = [this]() {
+    if (render_context_ != nullptr) {
+      mpv_render_context_set_update_callback(render_context_, nullptr, nullptr);
+    }
+    texture_id_ = 0;
+    {
+      std::lock_guard<std::mutex> lock(textures_mutex_);
+      texture_variants_.clear();
+      // H/W
+      textures_.clear();
+      // S/W
+      pixel_buffer_textures_.clear();
+    }
+    // Free (call destructor) |ANGLESurfaceManager| through the thread pool.
+    // This will ensure synchronized EGL or ANGLE usage & won't conflict with
+    // |Render| or |CheckAndResize| of other |VideoOutput|s.
+    surface_manager_.reset(nullptr);
+    // Free the mpv render context synchronously on the same thread pool before
+    // letting the destructor return. Posting it fire-and-forget allowed
+    // Player.dispose()'s delayed mpv_terminate_destroy() to run while the
+    // render context was still alive (mpv aborts in that case).
+    if (render_context_ != nullptr) {
+      mpv_render_context_free(render_context_);
+      render_context_ = nullptr;
+    }
+  };
+
   if (texture_id_) {
+    auto promise = std::make_shared<std::promise<void>>();
+    auto future = promise->get_future();
     registrar_->texture_registrar()->UnregisterTexture(
-        texture_id_, [&, texture_id = texture_id_]() {
-          // Add one more task into the thread pool queue & exit the destructor
-          // only when it gets executed. This will ensure that all the tasks
-          // posted to the thread pool i.e. render or resize before this are
-          // executed (and won't reference the dead object anymore), most
-          // notably |CheckAndResize| & |Render|.
-          auto future = thread_pool_ref_->Post([&, id = texture_id]() {
-            std::cout << "media_kit: VideoOutput: Free Texture: " << id
-                      << std::endl;
-            std::cout << "VideoOutput::~VideoOutput: "
-                      << reinterpret_cast<int64_t>(handle_) << std::endl;
-            std::lock_guard<std::mutex> lock(textures_mutex_);
-            texture_variants_.clear();
-            // H/W
-            textures_.clear();
-            // S/W
-            pixel_buffer_textures_.clear();
-            // Free (call destructor) |ANGLESurfaceManager| through the thread
-            // pool. This will ensure synchronized EGL or ANGLE usage & won't
-            // conflict with |Render| or |CheckAndResize| of other
-            // |VideoOutput|s.
-            surface_manager_.reset(nullptr);
-            promise.set_value();
+        texture_id_, [texture_id = texture_id_, promise, this,
+                      cleanup_on_thread_pool]() mutable {
+          std::cout << "media_kit: VideoOutput: Free Texture: " << texture_id
+                    << std::endl;
+          std::cout << "VideoOutput::~VideoOutput: "
+                    << reinterpret_cast<int64_t>(handle_) << std::endl;
+          // Add one task into the thread pool queue & exit the destructor
+          // only when it gets executed. This ensures that all tasks posted
+          // before it (render or resize) have completed, and the render
+          // context is freed before |future| becomes ready.
+          thread_pool_ref_->Post([promise, cleanup_on_thread_pool]() {
+            cleanup_on_thread_pool();
+            promise->set_value();
           });
         });
+    future.wait();
+  } else {
+    thread_pool_ref_->Post(cleanup_on_thread_pool).wait();
   }
-
-  promise.get_future().wait();
-  texture_id_ = 0;
-
-  thread_pool_ref_->Post([render_context = render_context_]() {
-    mpv_render_context_free(render_context);
-  });
 }
 
 void VideoOutput::NotifyRender() {
@@ -156,6 +170,9 @@ void VideoOutput::NotifyRender() {
 }
 
 void VideoOutput::Render() {
+  if (destroyed_ || render_context_ == nullptr) {
+    return;
+  }
   if (texture_id_) {
     // H/W
     if (surface_manager_ != nullptr) {
@@ -207,6 +224,9 @@ void VideoOutput::SetTextureUpdateCallback(
 void VideoOutput::SetSize(std::optional<int64_t> width,
                           std::optional<int64_t> height) {
   thread_pool_ref_->Post([&, width, height]() {
+    if (destroyed_) {
+      return;
+    }
     if (width.has_value()) {
       // H/W
       if (surface_manager_ != nullptr) {
@@ -239,6 +259,9 @@ void VideoOutput::SetSize(std::optional<int64_t> width,
 }
 
 void VideoOutput::CheckAndResize() {
+  if (destroyed_) {
+    return;
+  }
   // Check if a new texture with different dimensions is needed.
   auto required_width = GetVideoWidth(), required_height = GetVideoHeight();
   if (required_width < 1 || required_height < 1) {
@@ -312,12 +335,14 @@ void VideoOutput::Resize(int64_t required_width, int64_t required_height) {
         std::make_unique<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
             kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle, [&](auto, auto) {
               std::lock_guard<std::mutex> lock(textures_mutex_);
-              if (texture_id_) {
-                surface_manager_->Read();
-                return textures_.at(texture_id_).get();
-              } else {
-                return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
+              if (texture_id_ && surface_manager_ != nullptr) {
+                auto it = textures_.find(texture_id_);
+                if (it != textures_.end()) {
+                  surface_manager_->Read();
+                  return it->second.get();
+                }
               }
+              return (FlutterDesktopGpuSurfaceDescriptor*)nullptr;
             }));
     // Register new texture.
     texture_id_ =

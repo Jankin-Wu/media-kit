@@ -24,6 +24,7 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
   include_directories(
     "${LIBMPV_SRC}/include"
     "${ANGLE_SRC}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/compat/mpv"
   )
 
   add_library(
@@ -34,6 +35,14 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
     "video_output_manager.cc"
     "video_output.cc"
     "utils.cc"
+    "composition/composition_wire.cc"
+    "composition/blur_preview.cc"
+    "composition/overlay_host_window.cc"
+    "composition/overlay_timeline.cc"
+    "composition/quad_renderer.cc"
+    "composition/text_rasterizer.cc"
+    "composition/windows_composition_session.cc"
+    "composition/windows_composition_registry.cc"
     ${PLUGIN_SOURCES}
   )
 
@@ -46,7 +55,11 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
   target_compile_definitions(
     ${PLUGIN_NAME} PRIVATE
     FLUTTER_PLUGIN_IMPL
+    NOMINMAX
   )
+  if(MSVC)
+    target_compile_options(${PLUGIN_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+  endif()
 
   target_include_directories(
     ${PLUGIN_NAME} INTERFACE
@@ -62,6 +75,17 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
     "${LIBMPV_SRC}/libmpv.dll.a"
     "${ANGLE_SRC}/lib/libEGL.dll.lib"
     "${ANGLE_SRC}/lib/libGLESv2.dll.lib"
+
+    # Native composition (D3D11 flip-model popup + DirectWrite).
+    d3d11.lib
+    dxgi.lib
+    dxguid.lib
+    dwrite.lib
+    d3dcompiler.lib
+    dwmapi.lib
+    gdi32.lib
+    user32.lib
+    dbghelp.lib
   )
 else()
   message(NOTICE "media_kit: WARNING: package:media_kit_libs_*** not found.")

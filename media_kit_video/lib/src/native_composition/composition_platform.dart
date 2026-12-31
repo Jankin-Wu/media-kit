@@ -4,7 +4,6 @@
 /// All rights reserved.
 /// Use of this source code is governed by MIT license that can be found in the LICENSE file.
 import 'dart:async';
-import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -19,10 +18,7 @@ class MethodChannelCompositionCommands implements CompositionCommands {
   final MethodChannel channel;
 
   @override
-  Future<Object?> invoke(
-    String method, [
-    Object? arguments,
-  ]) {
+  Future<Object?> invoke(String method, [Object? arguments]) {
     return channel.invokeMethod<Object?>(method, arguments);
   }
 }
@@ -36,10 +32,12 @@ class ChannelCompositionCommands implements CompositionCommands {
     required String hostId,
     MethodChannel? sharedChannel,
     MethodChannel? perHostChannel,
-  })  : _shared = sharedChannel ??
-            const MethodChannel(kNativeCompositionCommandsChannel),
-        _perHost = perHostChannel ??
-            MethodChannel('$kNativeCompositionChannelPrefix/commands/$hostId');
+  }) : _shared =
+           sharedChannel ??
+           const MethodChannel(kNativeCompositionCommandsChannel),
+       _perHost =
+           perHostChannel ??
+           MethodChannel('$kNativeCompositionChannelPrefix/commands/$hostId');
 
   final MethodChannel _shared;
   final MethodChannel _perHost;
@@ -51,20 +49,22 @@ class ChannelCompositionCommands implements CompositionCommands {
     if (_usePerHost) {
       return _perHost.invokeMethod<Object?>(method, arguments);
     }
-    return _shared.invokeMethod<Object?>(method, arguments).then(
-      (value) {
-        _resolved = true;
-        return value;
-      },
-      onError: (Object error) {
-        if (error is MissingPluginException && !_resolved) {
-          _usePerHost = true;
-          _resolved = true;
-          return _perHost.invokeMethod<Object?>(method, arguments);
-        }
-        throw error;
-      },
-    );
+    return _shared
+        .invokeMethod<Object?>(method, arguments)
+        .then(
+          (value) {
+            _resolved = true;
+            return value;
+          },
+          onError: (Object error) {
+            if (error is MissingPluginException && !_resolved) {
+              _usePerHost = true;
+              _resolved = true;
+              return _perHost.invokeMethod<Object?>(method, arguments);
+            }
+            throw error;
+          },
+        );
   }
 }
 
@@ -84,8 +84,9 @@ class EventChannelCompositionEvents implements CompositionEvents {
 
   @override
   Stream<Object?> get stream {
-    return _sharedStream ??=
-        channel.receiveBroadcastStream().asBroadcastStream();
+    return _sharedStream ??= channel
+        .receiveBroadcastStream()
+        .asBroadcastStream();
   }
 
   /// Resets the shared stream; test-only.
@@ -104,10 +105,7 @@ class EventChannelCompositionEvents implements CompositionEvents {
 /// `waitUntilFirstFrameRendered` follows the composition host's readiness,
 /// which itself never waits for the native context to be created.
 class NativeVideoHost extends PlatformVideoController {
-  NativeVideoHost(
-    super.player,
-    super.configuration,
-  );
+  NativeVideoHost(super.player, super.configuration);
 
   /// Attaches the composition host's readiness future. Once it completes the
   /// legacy first-frame completer completes too, breaking the initialization
@@ -159,11 +157,13 @@ abstract class CompositionPlatformCapabilities {
   /// release only ships a macOS backend; other platforms use the texture
   /// adapter.
   static bool get supportsNative =>
-      !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.windows);
 
-  /// Whether the running OS can host the platform view. This is a
-  /// compile/runtime hint only; actual readiness is reported by `ready`.
-  static bool get supportsAppKitView => supportsNative && Platform.isMacOS;
+  /// Whether the running OS can host the macOS AppKit platform view.
+  static bool get supportsAppKitView =>
+      supportsNative && defaultTargetPlatform == TargetPlatform.macOS;
 
   /// Resolves support for callers that need an injectable value (tests).
   ///

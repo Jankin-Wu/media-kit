@@ -40,8 +40,10 @@ class VideoOutputManager {
                std::optional<int64_t> width,
                std::optional<int64_t> height);
 
-  // Destroys the |VideoOutput| with given handle.
-  void Dispose(int64_t handle);
+  // Destroys the |VideoOutput| with given handle. |on_complete| (if non-null)
+  // is invoked on the disposal worker thread once the native teardown has
+  // fully completed (including freeing the mpv render context).
+  void Dispose(int64_t handle, std::function<void()> on_complete = nullptr);
 
   ~VideoOutputManager();
 

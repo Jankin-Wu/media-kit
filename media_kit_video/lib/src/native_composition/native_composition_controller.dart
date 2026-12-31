@@ -105,7 +105,8 @@ class NativeCompositionController implements CompositionVideoHost {
       await _videoOutputConfigurator();
     } catch (error) {
       debugPrint(
-          'NativeCompositionController: video output setup failed: $error');
+        'NativeCompositionController: video output setup failed: $error',
+      );
     }
   }
 
@@ -333,13 +334,10 @@ class NativeCompositionController implements CompositionVideoHost {
     final intent = _pendingColorIntent;
     if (intent == null) return;
     _pendingColorIntent = null;
-    await _sendCommand(
-      'color',
-      <String, Object?>{
-        'revision': _colorRevision,
-        ...intent.toWire(),
-      },
-    );
+    await _sendCommand('color', <String, Object?>{
+      'revision': _colorRevision,
+      ...intent.toWire(),
+    });
   }
 
   Future<void> _sendPendingMediaStart() async {
@@ -353,10 +351,7 @@ class NativeCompositionController implements CompositionVideoHost {
     final token = _pendingRequestTokens.remove(generation) ?? 0;
     await _sendCommand(
       'beginMedia',
-      <String, Object?>{
-        'mediaGen': generation,
-        'requestToken': token,
-      },
+      <String, Object?>{'mediaGen': generation, 'requestToken': token},
       mediaGen: generation,
       timelineGen: 0,
     );
@@ -446,7 +441,9 @@ class NativeCompositionController implements CompositionVideoHost {
       _bindingConfirmed = true;
       _updateStatus(
         requestedRenderer: _options.renderer.name,
-        activeHost: 'appKitView',
+        activeHost: defaultTargetPlatform == TargetPlatform.windows
+            ? 'overlayWindow'
+            : 'appKitView',
         outputEpoch: _outputEpoch,
       );
 
@@ -478,16 +475,15 @@ class NativeCompositionController implements CompositionVideoHost {
 
   void _startBindingPoll(int attempt) {
     _cancelBindingTimers();
-    _bindingPollTimer = Timer.periodic(
-      kNativeCompositionBindingPollInterval,
-      (_) {
-        if (_disposed || attempt != _currentAttempt || _nativeReady) {
-          _cancelBindingTimers();
-          return;
-        }
-        unawaited(_pollSnapshot(attempt));
-      },
-    );
+    _bindingPollTimer = Timer.periodic(kNativeCompositionBindingPollInterval, (
+      _,
+    ) {
+      if (_disposed || attempt != _currentAttempt || _nativeReady) {
+        _cancelBindingTimers();
+        return;
+      }
+      unawaited(_pollSnapshot(attempt));
+    });
   }
 
   Future<void> _pollSnapshot(int attempt) async {
@@ -572,7 +568,9 @@ class NativeCompositionController implements CompositionVideoHost {
       state: NativeCompositionState.nativeReady,
       nativeReady: true,
       activeRenderer: activeRenderer,
-      activeHost: 'appKitView',
+      activeHost: defaultTargetPlatform == TargetPlatform.windows
+          ? 'overlayWindow'
+          : 'appKitView',
       clearFallbackReason: true,
       outputEpoch: _outputEpoch,
     );
@@ -612,8 +610,18 @@ class NativeCompositionController implements CompositionVideoHost {
     _completeControllerGate();
   }
 
+  /// Real texture [VideoController] created on Windows after native detach.
+  final ValueNotifier<VideoController?> textureFallbackVideoController =
+      ValueNotifier<VideoController?>(null);
+  VideoController? _ownedTextureController;
+  bool _enteringTextureFallback = false;
+
   void _fallbackToTexture(String reason) {
     if (_disposed) return;
+    final bool alreadyFallback =
+        _status.value.state == NativeCompositionState.textureFallback &&
+            _enteringTextureFallback;
+    if (alreadyFallback) return;
     _cancelBindingTimers();
     _pendingCommands.clear();
     _pendingMediaStarts.clear();
@@ -636,7 +644,9 @@ class NativeCompositionController implements CompositionVideoHost {
       ReadyResult(NativeCompositionReadyOutcome.textureReady, reason: reason),
     );
     _failPendingFirstFrames(reason);
-    if (needsDetach && bindingId != 0) {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+      unawaited(_enterWindowsTextureFallback(bindingId, reason));
+    } else if (needsDetach && bindingId != 0) {
       unawaited(
         _commands
             .invoke(
@@ -652,6 +662,101 @@ class NativeCompositionController implements CompositionVideoHost {
       );
     }
     _completeControllerGate();
+  }
+
+  /// Switches a native render-API session over to a real Flutter texture output.
+  ///
+  /// The native render context must be released before the texture
+  /// `VideoController` creates its own libmpv render context; detaching `vo`
+  /// first prevents libmpv's VO queue from stalling on the destroyed context.
+  Future<void> _enterWindowsTextureFallback(
+    int bindingId,
+    String reason,
+  ) async {
+    if (_enteringTextureFallback) return;
+    _enteringTextureFallback = true;
+    try {
+      final playlistBefore = _player.state.playlist;
+      final positionBefore = _player.state.position;
+      final wasPlaying = _player.state.playing;
+      var voConfiguredBefore = false;
+      try {
+        final platformBefore = _player.platform;
+        if (platformBefore is NativePlayer) {
+          voConfiguredBefore =
+              await platformBefore.getProperty('vo-configured') == 'yes';
+        }
+      } catch (_) {}
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        try {
+          await platform.setProperty(
+            'vo',
+            'null',
+            waitForInitialization: false,
+          );
+        } catch (_) {}
+      }
+      await _commands.invoke(
+        'detach',
+        CompositionEnvelope(
+          op: 'detach',
+          hostId: _hostId,
+          bindingId: bindingId,
+          payload: <String, Object?>{'bindingId': bindingId},
+        ).toWire(),
+      );
+      if (_disposed || _host != NativeCompositionHost.texture) return;
+      final vc = VideoController(_player);
+      _ownedTextureController = vc;
+      await vc.platform.future;
+      if (_disposed || _host != NativeCompositionHost.texture) {
+        if (identical(_ownedTextureController, vc)) {
+          _ownedTextureController = null;
+        }
+        // Leave native VideoOutput cleanup to Player.dispose() via the
+        // registered platform.release callback; calling dispose() here only
+        // disposes Dart ValueNotifiers and skips VideoOutputManager.Dispose.
+        return;
+      }
+      textureFallbackVideoController.value = vc;
+      _updateStatus(
+        state: NativeCompositionState.textureFallback,
+        nativeReady: false,
+        requestedRenderer: _options.renderer.name,
+        activeHost: 'textureAdapter',
+        fallbackReason: reason,
+      );
+      // Switching `vo` through `null` and back to `libmpv` on Windows detaches
+      // the VO queue and leaves `vo-configured` at `no` for the current file
+      // until media is loaded again. Re-open the already-loaded playlist only
+      // when media was actively outputting (never at initial startup fallback).
+      if (voConfiguredBefore &&
+          playlistBefore.medias.isNotEmpty &&
+          !_disposed &&
+          _host == NativeCompositionHost.texture) {
+        final safeIndex = playlistBefore.index >= 0 &&
+                playlistBefore.index < playlistBefore.medias.length
+            ? playlistBefore.index
+            : 0;
+        await _player.open(
+          Playlist(
+            List<Media>.unmodifiable(playlistBefore.medias),
+            index: safeIndex,
+          ),
+          play: wasPlaying,
+        );
+        unawaited(Future<void>.delayed(const Duration(milliseconds: 600))
+            .then<void>((_) async {
+          if (_disposed || _host != NativeCompositionHost.texture) return;
+          try {
+            await _player.seek(positionBefore);
+          } catch (_) {}
+        }));
+      }
+    } catch (error) {
+      debugPrint('NativeCompositionController: texture fallback error: $error');
+    }
   }
 
   void _failPendingFirstFrames(String reason) {
@@ -783,10 +888,7 @@ class NativeCompositionController implements CompositionVideoHost {
     if (!_nativeReady) {
       _finishPrepare(
         _currentAttempt,
-        CompositionException(
-          classifyCompositionError(reason).code,
-          reason,
-        ),
+        CompositionException(classifyCompositionError(reason).code, reason),
       );
       return;
     }
@@ -1001,13 +1103,10 @@ class NativeCompositionController implements CompositionVideoHost {
   }
 
   Future<NativeCompositionAck> _sendViewport(CompositionViewport viewport) {
-    return _sendCommand(
-      'viewport',
-      <String, Object?>{
-        'revision': _viewportRevision,
-        ...viewport.toWire(),
-      },
-    );
+    return _sendCommand('viewport', <String, Object?>{
+      'revision': _viewportRevision,
+      ...viewport.toWire(),
+    });
   }
 
   // ----------------------------------------------------------------
@@ -1106,10 +1205,7 @@ class NativeCompositionController implements CompositionVideoHost {
   int setColorIntent(ColorIntent intent) {
     final revision = ++_colorRevision;
     if (_disposed) return revision;
-    final payload = <String, Object?>{
-      'revision': revision,
-      ...intent.toWire(),
-    };
+    final payload = <String, Object?>{'revision': revision, ...intent.toWire()};
     if (!_bindingReady) {
       _pendingColorIntent = intent;
       return revision;
@@ -1236,10 +1332,7 @@ class NativeCompositionController implements CompositionVideoHost {
   /// Resets the overlay timeline after a seek or track switch.
   ///
   /// Invalidates old cues without rebuilding the renderer.
-  NativeCompositionAck resetTimeline(
-    String reason, {
-    required int targetUs,
-  }) {
+  NativeCompositionAck resetTimeline(String reason, {required int targetUs}) {
     if (_disposed) return NativeCompositionAck.stale;
     if (targetUs < 0) return NativeCompositionAck.invalid;
     final generation = ++_timelineGeneration;
@@ -1287,8 +1380,9 @@ class NativeCompositionController implements CompositionVideoHost {
   /// Fetches raw overlay diagnostics (`overlay` and `overlayPerf` maps) from
   /// the native host without disturbing the controller's status listenable.
   /// Used by diagnostics and automated A/B benchmarks.
-  Future<Map<String, Object?>> overlayDiagnostics(
-      {bool resetPerf = false}) async {
+  Future<Map<String, Object?>> overlayDiagnostics({
+    bool resetPerf = false,
+  }) async {
     if (_disposed || _host != NativeCompositionHost.native) {
       return <String, Object?>{
         'activeHost':
@@ -1381,6 +1475,16 @@ class NativeCompositionController implements CompositionVideoHost {
       }
     }
 
+    // Do not call PlatformVideoController.dispose() here: it only disposes
+    // Dart ValueNotifiers and never releases the native VideoOutput. Native
+    // texture outputs register their own cleanup in player.platform.release
+    // and Player.dispose() awaits them before terminating the mpv handle.
+    // Disposing the notifiers early makes that release callback throw on
+    // double disposal and skip VideoOutputManager.Dispose, leaving a live
+    // mpv render context behind.
+    _ownedTextureController = null;
+    textureFallbackVideoController.value = null;
+    textureFallbackVideoController.dispose();
     _status.dispose();
   }
 

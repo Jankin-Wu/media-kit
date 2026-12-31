@@ -38,11 +38,21 @@ void VideoOutputManager::SetSize(int64_t handle,
   }).detach();
 }
 
-void VideoOutputManager::Dispose(int64_t handle) {
+void VideoOutputManager::Dispose(int64_t handle,
+                                 std::function<void()> on_complete) {
   std::thread([=]() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (video_outputs_.find(handle) != video_outputs_.end()) {
-      video_outputs_.erase(handle);
+    try {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (video_outputs_.find(handle) != video_outputs_.end()) {
+          video_outputs_.erase(handle);
+        }
+      }
+    } catch (...) {
+      // Never leave the caller waiting for completion notification.
+    }
+    if (on_complete) {
+      on_complete();
     }
   }).detach();
 }
