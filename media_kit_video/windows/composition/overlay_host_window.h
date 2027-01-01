@@ -10,6 +10,7 @@
 
 #include <Windows.h>
 #include <d3d11.h>
+#include <dcomp.h>
 #include <dxgi1_4.h>
 #include <dxgi1_5.h>
 #include <dxgi1_6.h>
@@ -79,11 +80,15 @@ class OverlayHostWindow {
   // (invisible windows such as IME helpers may legitimately sit between).
   bool isBelowHostZOrder() const;
 
+  bool composed() const { return composed_.load(); }
   long colorSpaceHr() const { return colorSpaceHr_.load(); }
   long checkColorSpaceHr() const { return checkColorSpaceHr_.load(); }
   uint32_t checkColorSpaceSupport() const {
     return checkColorSpaceSupport_.load();
   }
+  uint32_t hdrMasteringPeak() const { return hdrMasteringPeak_.load(); }
+  uint16_t hdrMaxCll() const { return hdrMaxCll_.load(); }
+  uint16_t hdrMaxFall() const { return hdrMaxFall_.load(); }
   long hdrMetaSetHr() const { return hdrMetaSetHr_.load(); }
   long hdrMetaClearHr() const { return hdrMetaClearHr_.load(); }
   long presentHr() const { return presentHr_.load(); }
@@ -110,6 +115,8 @@ class OverlayHostWindow {
   bool ApplyColorSpaceAndMetadata(DXGI_COLOR_SPACE_TYPE videoColorSpace,
                                   bool isHdr,
                                   const HdrOutputMetadata& hdrMeta);
+  bool CreateHdrComposition(const DXGI_SWAP_CHAIN_DESC1& desc);
+  void ReleaseComposition();
   void ClearHdrMetadata();
   bool EnsureBackBufferRtv();
   bool ComputeClampedScreenRect(RECT* outRect) const;
@@ -120,6 +127,10 @@ class OverlayHostWindow {
   HWND flutterViewHwnd_ = nullptr;
   HWND hwnd_ = nullptr;
 
+  Microsoft::WRL::ComPtr<IDCompositionDevice> composition_;
+  Microsoft::WRL::ComPtr<IDCompositionTarget> target_;
+  Microsoft::WRL::ComPtr<IDCompositionVisual> visual_;
+  std::atomic<bool> composed_{false};
   Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory_;
   Microsoft::WRL::ComPtr<IDXGISwapChain1> videoSwapChain_;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> videoRtv_;
@@ -135,6 +146,9 @@ class OverlayHostWindow {
   std::atomic<long> colorSpaceHr_{0};
   std::atomic<long> checkColorSpaceHr_{0};
   std::atomic<uint32_t> checkColorSpaceSupport_{0};
+  std::atomic<uint32_t> hdrMasteringPeak_{0};
+  std::atomic<uint16_t> hdrMaxCll_{0};
+  std::atomic<uint16_t> hdrMaxFall_{0};
   std::atomic<long> hdrMetaSetHr_{0};
   std::atomic<long> hdrMetaClearHr_{0};
   std::atomic<long> presentHr_{0};

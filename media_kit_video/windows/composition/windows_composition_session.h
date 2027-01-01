@@ -265,6 +265,7 @@ class WindowsCompositionSession
   std::string lastRawH_;
   std::atomic<int64_t> lastDisplayColorSpace_{0};
   std::atomic<bool> lastDisplayHasAC_{false};
+  std::atomic<bool> hdrUnavailable_{false};
   std::atomic<float> displayMaxLumNits_{0.0f};
   std::atomic<float> displayMinLumNits_{0.0f};
   std::atomic<int> streamMaxCll_{0};

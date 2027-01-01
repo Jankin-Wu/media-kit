@@ -83,6 +83,7 @@ if(MEDIA_KIT_LIBS_AVAILABLE)
     dwrite.lib
     d3dcompiler.lib
     dwmapi.lib
+    dcomp.lib
     gdi32.lib
     user32.lib
     dbghelp.lib

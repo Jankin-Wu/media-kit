@@ -85,6 +85,9 @@ void OverlayHostWindow::ClearHdrMetadata() {
       hdrMetaClearHr_ = static_cast<long>(
           sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr));
     }
+    hdrMasteringPeak_ = 0;
+    hdrMaxCll_ = 0;
+    hdrMaxFall_ = 0;
     hdrMetaActive_ = false;
     hasLastHdrMeta_ = false;
   }
@@ -95,6 +98,7 @@ void OverlayHostWindow::Shutdown() {
     SetWindowVisibleSync(false);
   }
   ClearHdrMetadata();
+  ReleaseComposition();
   videoRtv_.Reset();
   videoSwapChain_.Reset();
   dxgiFactory_.Reset();
@@ -300,7 +304,9 @@ bool OverlayHostWindow::ApplyFrameAndScale(
     ApplyPlacement();
     return false;
   }
-  ApplyColorSpaceAndMetadata(videoColorSpace, isHdr, meta);
+  if (!ApplyColorSpaceAndMetadata(videoColorSpace, isHdr, meta) && isHdr) {
+    return false;
+  }
   ApplyPlacement();
   return true;
 }
@@ -326,6 +332,7 @@ bool OverlayHostWindow::EnsureSwapChain(uint32_t pixelWidth,
     backBuffer->GetDesc(&desc);
     curW = desc.Width;
     curH = desc.Height;
+    backBuffer.Reset();
     if (curW != pixelWidth || curH != pixelHeight || !videoRtv_) {
       if (!ResizeVideoSwapChain(pixelWidth, pixelHeight, videoFormat)) {
         return false;
@@ -353,10 +360,48 @@ bool OverlayHostWindow::EnsureBackBufferRtv() {
   return true;
 }
 
+void OverlayHostWindow::ReleaseComposition() {
+  composed_ = false;
+  if (target_) {
+    target_->SetRoot(nullptr);
+    composition_->Commit();
+  }
+  visual_.Reset();
+  target_.Reset();
+  composition_.Reset();
+}
+
+bool OverlayHostWindow::CreateHdrComposition(const DXGI_SWAP_CHAIN_DESC1& desc) {
+  Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+  // An axis-aligned PQ visual can be promoted to an MPO plane whose scanout
+  // loses HDR contrast. Keep DWM composition with a subpixel shear (0.216 px
+  // at 2160p); the PQ texture and the SDR HWND path remain untouched.
+  D2D_MATRIX_3X2_F matrix{};
+  matrix._11 = matrix._22 = 1.0f;
+  matrix._21 = 0.0001f;
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> chain;
+  if (FAILED(device_.As(&dxgi)) ||
+      FAILED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&composition_))) ||
+      FAILED(composition_->CreateTargetForHwnd(hwnd_, TRUE, &target_)) ||
+      FAILED(composition_->CreateVisual(&visual_)) ||
+      FAILED(dxgiFactory_->CreateSwapChainForComposition(
+          device_.Get(), &desc, nullptr, &chain)) ||
+      FAILED(visual_->SetTransform(matrix)) ||
+      FAILED(visual_->SetContent(chain.Get())) ||
+      FAILED(target_->SetRoot(visual_.Get())) || FAILED(composition_->Commit())) {
+    ReleaseComposition();
+    return false;
+  }
+  videoSwapChain_ = chain;
+  composed_ = true;
+  return true;
+}
+
 bool OverlayHostWindow::CreateVideoSwapChain(uint32_t pixelWidth,
                                              uint32_t pixelHeight,
                                              DXGI_FORMAT videoFormat) {
   ClearHdrMetadata();
+  ReleaseComposition();
   videoRtv_.Reset();
   videoSwapChain_.Reset();
 
@@ -371,10 +416,13 @@ bool OverlayHostWindow::CreateVideoSwapChain(uint32_t pixelWidth,
   desc.Scaling = DXGI_SCALING_STRETCH;
   desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
   desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-  if (FAILED(dxgiFactory_->CreateSwapChainForHwnd(
-          device_.Get(), hwnd_, &desc, nullptr, nullptr,
-          &videoSwapChain_)) ||
-      !videoSwapChain_) {
+  if (videoFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
+    // Composition swap chains require FLIP_SEQUENTIAL and STRETCH.
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    if (!CreateHdrComposition(desc)) return false;
+  } else if (FAILED(dxgiFactory_->CreateSwapChainForHwnd(
+                 device_.Get(), hwnd_, &desc, nullptr, nullptr,
+                 &videoSwapChain_))) {
     return false;
   }
   currentVideoFormat_ = videoFormat;
@@ -418,6 +466,11 @@ bool OverlayHostWindow::ApplyColorSpaceAndMetadata(
     checkColorSpaceHr_ = static_cast<long>(
         sc3->CheckColorSpaceSupport(videoColorSpace, &support));
     checkColorSpaceSupport_ = support;
+    if (isHdr && (FAILED(checkColorSpaceHr_.load()) ||
+                  !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))) {
+      colorSpaceHr_ = DXGI_ERROR_UNSUPPORTED;
+      return false;
+    }
     sr = sc3->SetColorSpace1(videoColorSpace);
     colorSpaceHr_ = static_cast<long>(sr);
     if (SUCCEEDED(sr)) {
@@ -456,6 +509,9 @@ bool OverlayHostWindow::ApplyColorSpaceAndMetadata(
             sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(meta),
                                 &meta));
         hdrMetaActive_ = hdrMetaSetHr_ == 0;
+        hdrMasteringPeak_ = hdrMetaActive_ ? meta.MaxMasteringLuminance : 0;
+        hdrMaxCll_ = hdrMetaActive_ ? meta.MaxContentLightLevel : 0;
+        hdrMaxFall_ = hdrMetaActive_ ? meta.MaxFrameAverageLightLevel : 0;
         lastHdrMeta_ = hdrMeta;
         hasLastHdrMeta_ = true;
       }

@@ -38,6 +38,15 @@ bool SetMpvStringProp(mpv_handle* mpv, const char* name, const std::string& valu
   return mpv_set_property_string(mpv, name, value.c_str()) >= 0;
 }
 
+int ReadLuminance(mpv_handle* mpv, const char* property) {
+  double nits = 0;
+  if (mpv_get_property(mpv, property, MPV_FORMAT_DOUBLE, &nits) < 0 ||
+      !std::isfinite(nits) || nits <= 0 || nits > 10000) {
+    return 0;
+  }
+  return static_cast<int>(std::lround(nits));
+}
+
 int64_t ParseInt64Safe(const std::string& text, int64_t fallback = 0) {
   if (text.empty()) {
     return fallback;
@@ -392,6 +401,9 @@ Map WindowsCompositionSession::beginMedia(int64_t mediaGen,
     mediaVideoH_ = 0;
     sourceTransfer_.clear();
     sourcePrimaries_.clear();
+    streamMaxLumNits_ = 0;
+    streamMaxCll_ = 0;
+    streamMaxFall_ = 0;
     if (colorRevision_ > 0) {
       appliedColorRevision_ = 0;
     }
@@ -654,15 +666,29 @@ void WindowsCompositionSession::ApplyColorOnMainThread(bool force) {
     intentCopy = colorIntent_;
   }
   const DisplayColorConfiguration cfg =
-      decideDisplayColor(hasAC, peakNits, source, intentCopy);
+      decideDisplayColor(hasAC && !hdrUnavailable_.load(), peakNits, source, intentCopy);
 
   bool ok = true;
   ok = SetMpvStringProp(mpv_, "icc-profile-auto", "no") && ok;
   ok = SetMpvStringProp(mpv_, "target-prim", cfg.targetPrimaries) && ok;
   ok = SetMpvStringProp(mpv_, "target-trc", cfg.targetTransfer) && ok;
-  SetMpvStringProp(mpv_, "target-peak", cfg.targetPeak);
-  SetMpvStringProp(mpv_, "tone-mapping", cfg.pqOutput ? "bt.2390" : "auto");
-  SetMpvStringProp(mpv_, "tone-mapping-param", "default");
+  const int sourcePeak = std::max(streamMaxLumNits_.load(), streamMaxCll_.load());
+  const bool compress = cfg.pqOutput && peakNits > 0 && sourcePeak > peakNits;
+  const char* curve = !cfg.pqOutput ? "auto" : compress ? "mobius" : "bt.2390";
+  // A peak-only change can leave gpu-next using the previous display's LUT.
+  const bool refreshLut = cfg.pqOutput &&
+      GetMpvStringProp(mpv_, "target-peak") != cfg.targetPeak &&
+      GetMpvStringProp(mpv_, "tone-mapping") == curve;
+  ok = SetMpvStringProp(mpv_, "target-peak", cfg.targetPeak) && ok;
+  if (refreshLut) {
+    ok = SetMpvStringProp(mpv_, "tone-mapping", "auto") && ok;
+  }
+  // The linear knee is relative to display peak, not a fixed nit value.
+  ok = SetMpvStringProp(mpv_, "tone-mapping-param", "default") && ok;
+  if (compress && !SetMpvStringProp(mpv_, "tone-mapping-linear-knee", "0.1")) {
+    curve = "bt.2390";
+  }
+  ok = SetMpvStringProp(mpv_, "tone-mapping", curve) && ok;
 
   {
     std::lock_guard<std::mutex> lock(stateMutex_);
@@ -779,28 +805,17 @@ void WindowsCompositionSession::RefreshMpvMetadataOnMainThread() {
   }
   const std::string gamma = GetMpvStringProp(mpv_, "video-params/gamma");
   const std::string primaries = GetMpvStringProp(mpv_, "video-params/primaries");
-  double maxCll = 0.0;
-  if (mpv_get_property(mpv_, "video-params/max-cll", MPV_FORMAT_DOUBLE,
-                       &maxCll) >= 0 &&
-      maxCll > 0) {
-    streamMaxCll_.store(static_cast<int>(std::lround(maxCll)));
-  }
-  double maxFall = 0.0;
-  if (mpv_get_property(mpv_, "video-params/max-fall", MPV_FORMAT_DOUBLE,
-                       &maxFall) >= 0 &&
-      maxFall > 0) {
-    streamMaxFall_.store(static_cast<int>(std::lround(maxFall)));
-  }
-  double maxLum = 0.0;
-  if (mpv_get_property(mpv_, "video-params/max-lum", MPV_FORMAT_DOUBLE,
-                       &maxLum) >= 0 &&
-      maxLum > 0) {
-    streamMaxLumNits_.store(static_cast<int>(std::lround(maxLum)));
-  }
+  const int maxCll = ReadLuminance(mpv_, "video-params/max-cll");
+  const int maxFall = ReadLuminance(mpv_, "video-params/max-fall");
+  const int maxLum = ReadLuminance(mpv_, "video-params/max-luma");
 
   bool changed = false;
   {
     std::lock_guard<std::mutex> lock(stateMutex_);
+    changed = streamMaxCll_.load() != maxCll || streamMaxLumNits_.load() != maxLum;
+    streamMaxCll_ = maxCll;
+    streamMaxFall_ = maxFall;
+    streamMaxLumNits_ = maxLum;
     const double ratio =
         aspectFromMpv > 0
             ? aspectFromMpv
@@ -996,12 +1011,19 @@ Map WindowsCompositionSession::diagnosticsMap() const {
       MakeInt(hostWindow_ ? hostWindow_->checkColorSpaceHr() : -999);
   info[Value("checkColorSpaceSupport")] =
       MakeInt(hostWindow_ ? hostWindow_->checkColorSpaceSupport() : 0);
+  if (hostWindow_) {
+    info[Value("hdrMasteringPeak")] = MakeInt(hostWindow_->hdrMasteringPeak());
+    info[Value("hdrMaxCll")] = MakeInt(hostWindow_->hdrMaxCll());
+    info[Value("hdrMaxFall")] = MakeInt(hostWindow_->hdrMaxFall());
+  }
   info[Value("hdrMetaSetHr")] =
       MakeInt(hostWindow_ ? hostWindow_->hdrMetaSetHr() : -999);
   info[Value("hdrMetaClearHr")] =
       MakeInt(hostWindow_ ? hostWindow_->hdrMetaClearHr() : 0);
   info[Value("presentHr")] =
       MakeInt(hostWindow_ ? hostWindow_->presentHr() : -999);
+  info[Value("hdrComposition")] = Value(hostWindow_ && hostWindow_->composed());
+  info[Value("hdrUnavailable")] = Value(hdrUnavailable_.load());
   info[Value("appliedColorSpace")] =
       MakeInt(hostWindow_ ? hostWindow_->appliedColorSpace() : -1);
   return info;
@@ -1366,6 +1388,7 @@ void WindowsCompositionSession::RenderThreadMain() {
       const int64_t cs = lastDisplayColorSpace_.load();
       if (hmon != lastQueriedHmon_ || cs != lastQueriedMonitorCs_ ||
           peakNits != lastQueriedPeakNits_) {
+        hdrUnavailable_ = false;
         lastQueriedHmon_ = hmon;
         lastQueriedMonitorCs_ = cs;
         lastQueriedPeakNits_ = peakNits;
@@ -1433,6 +1456,11 @@ void WindowsCompositionSession::RenderThreadMain() {
                                          videoColorSpace, wantHostVisible,
                                          &hostResized, &hdrMeta,
                                          preferNativeViewRect)) {
+      // Never present PQ samples on an untagged surface. Re-evaluate HDR
+      // after the display or Windows advanced color configuration changes.
+      if (isPQ && !hdrUnavailable_.exchange(true)) {
+        ApplyColorOnMainThread(true);
+      }
       continue;
     }
     const uint32_t pixelW = std::max(1u, hostWindow_->pixelWidth());
