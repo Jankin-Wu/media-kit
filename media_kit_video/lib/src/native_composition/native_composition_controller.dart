@@ -60,17 +60,19 @@ class NativeCompositionController implements CompositionVideoHost {
     required Future<int> Function() handleProvider,
     required Future<void> Function() videoOutputConfigurator,
     VideoController? videoController,
+    VideoControllerConfiguration videoControllerConfiguration =
+        const VideoControllerConfiguration(),
   })  : _player = player,
-        _videoController = videoController ?? _createVideoController(player),
+        _videoController = videoController?.nativeHost is NativeVideoHost
+            ? videoController!
+            : _createVideoController(player, videoControllerConfiguration),
         _options = options,
         _hostId = hostId,
         _commands = commands,
         _handleProvider = handleProvider,
         _videoOutputConfigurator = videoOutputConfigurator {
-    final host = _videoController.nativeHost;
-    if (host is NativeVideoHost && videoController == null) {
-      host.attachReadiness(_readyCompleter.future);
-    }
+    final host = _videoController.nativeHost as NativeVideoHost;
+    host.attachReadiness(_readyCompleter.future);
     unawaited(_configureVideoOutput());
     _eventSubscription = events.listen(
       _handleEvent,
@@ -87,8 +89,11 @@ class NativeCompositionController implements CompositionVideoHost {
 
   /// Creates the single [VideoController] for [player], opting it into the
   /// composition host instead of a second texture output.
-  static VideoController _createVideoController(Player player) {
-    final host = NativeVideoHost(player, const VideoControllerConfiguration());
+  static VideoController _createVideoController(
+    Player player,
+    VideoControllerConfiguration configuration,
+  ) {
+    final host = NativeVideoHost(player, configuration);
     return VideoController(player, nativeHost: host);
   }
 
@@ -133,13 +138,16 @@ class NativeCompositionController implements CompositionVideoHost {
 
   /// Creates a controller synchronously for [player].
   ///
-  /// When [videoController] is provided it must be the video controller of
-  /// [player]; otherwise a new [VideoController] is created so the player has
-  /// exactly one video output.
+  /// A supplied [videoController] is reused only when it already carries a
+  /// [NativeVideoHost]. A plain texture controller is deliberately ignored:
+  /// it would create a legacy `TextureHW` render context and race the
+  /// composition host for the same mpv core.
   factory NativeCompositionController.create(
     Player player, {
     CompositionOptions options = const CompositionOptions(),
     VideoController? videoController,
+    VideoControllerConfiguration videoControllerConfiguration =
+        const VideoControllerConfiguration(),
     CompositionCommands? commands,
     CompositionEvents? events,
   }) {
@@ -154,6 +162,7 @@ class NativeCompositionController implements CompositionVideoHost {
     return NativeCompositionController._(
       player: player,
       videoController: videoController,
+      videoControllerConfiguration: videoControllerConfiguration,
       options: options,
       hostId: hostId,
       commands: useNativeCommands,

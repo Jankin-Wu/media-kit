@@ -14,6 +14,7 @@ import 'package:media_kit_video/src/native_composition/composition_platform.dart
 import 'package:media_kit_video/src/native_composition/composition_protocol.dart';
 import 'package:media_kit_video/src/native_composition/native_composition_controller.dart';
 import 'package:media_kit_video/src/video_controller/platform_video_controller.dart';
+import 'package:media_kit_video/src/video_controller/video_controller.dart';
 
 class _FakePlatformPlayer extends PlatformPlayer {
   _FakePlatformPlayer() : super(configuration: const PlayerConfiguration());
@@ -839,6 +840,54 @@ void main() {
       readiness.complete(null);
       await Future<void>.delayed(Duration.zero);
       expect(completed, isTrue);
+    });
+
+    test('composition ignores a plain texture VideoController and creates one '
+        'native host controller', () async {
+      final player = _fakePlayer();
+      final plain = VideoController(player);
+      final configuration = const VideoControllerConfiguration(hwdec: 'auto');
+      final controller = NativeCompositionController.create(
+        player,
+        options: const CompositionOptions(
+          platformSupportOverride: false,
+        ),
+        videoController: plain,
+        videoControllerConfiguration: configuration,
+        commands: _FakeCommands(),
+        events: _FakeEvents().asTransport(),
+      );
+
+      expect(controller.videoController, isNot(same(plain)));
+      expect(controller.videoController.player, same(player));
+      expect(controller.videoController.nativeHost, isA<NativeVideoHost>());
+      expect(
+        controller.videoController.nativeHost!.configuration.hwdec,
+        'auto',
+      );
+      await controller.dispose();
+    });
+
+    test('composition reuses a supplied controller that already has a '
+        'native host', () async {
+      final player = _fakePlayer();
+      final host = NativeVideoHost(
+        player,
+        const VideoControllerConfiguration(),
+      );
+      final existing = VideoController(player, nativeHost: host);
+      final controller = NativeCompositionController.create(
+        player,
+        options: const CompositionOptions(
+          platformSupportOverride: false,
+        ),
+        videoController: existing,
+        commands: _FakeCommands(),
+        events: _FakeEvents().asTransport(),
+      );
+
+      expect(controller.videoController, same(existing));
+      await controller.dispose();
     });
   });
   group('NativeCompositionController start ordering', () {
