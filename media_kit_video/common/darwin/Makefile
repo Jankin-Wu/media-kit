@@ -23,7 +23,12 @@ TAR_WILDCARDS_FLAG := $(shell ${TAR} --version 2>&1 | grep -q 'GNU' && echo "--w
 	rm -f .cache/headers/mpv.tar.gz
 	ln -s mpv-${MPV_HEADERS_VERSION}.tar.gz .cache/headers/mpv.tar.gz
 
-${HEADERS_DESTDIR_ESCAPED}/mpv/*.h: .cache/headers/mpv.tar.gz
-	mkdir -p ${HEADERS_DESTDIR_ESCAPED}/mpv
-	${TAR} ${TAR_WILDCARDS_FLAG} -xvf .cache/headers/mpv.tar.gz --strip-components 2 -C ${HEADERS_DESTDIR_ESCAPED}/mpv/ 'mpv-*/libmpv/*.h'
-	touch ${HEADERS_DESTDIR_ESCAPED}/mpv/*.h
+# mpv headers are checked in under macos/Headers/mpv and ios/Headers/mpv.
+# Only download the tarball when they are missing.
+${HEADERS_DESTDIR_ESCAPED}/mpv/*.h:
+	@if ! ls ${HEADERS_DESTDIR_ESCAPED}/mpv/*.h >/dev/null 2>&1; then \
+		$(MAKE) .cache/headers/mpv.tar.gz; \
+		mkdir -p ${HEADERS_DESTDIR_ESCAPED}/mpv; \
+		${TAR} ${TAR_WILDCARDS_FLAG} -xvf .cache/headers/mpv.tar.gz --strip-components 2 -C ${HEADERS_DESTDIR_ESCAPED}/mpv/ 'mpv-*/libmpv/*.h'; \
+		touch ${HEADERS_DESTDIR_ESCAPED}/mpv/*.h; \
+	fi
