@@ -820,13 +820,23 @@ final class OutputSession {
   }
 
   /// Tries the remaining renderer candidates in order. `auto` lists
-  /// `gpu-next` first and (if allowed) `gpu`; a retry is only attempted for
-  /// "unsupported / not compiled" failures, never for invalid parameters or a
-  /// lost GL context.
+  /// `gpu-next` first and (if allowed) `gpu`. An explicit gpu-next-only
+  /// request (`probe` / `gpuNext`) still reports the exact failure instead of
+  /// retrying another renderer.
   private func createRendererWithFallback(context: CGLContextObj) -> RendererCreateResult {
     if !supportsGraphics {
       failSession(reason: "unsupportedGraphics:\(options.graphics)")
       return .failed
+    }
+    let capabilities = MpvRenderCapabilities.current
+    if !capabilities.rendererSelectionAvailable {
+      let reason =
+        "rendererSelectionUnavailable:compiled=\(capabilities.compiledClientApiVersion)," +
+        "runtime=\(capabilities.runtimeClientApiVersion)," +
+        "parameter=\(capabilities.rendererParameterSupported)"
+      rendererCandidates = []
+      failSession(reason: reason)
+      return .unavailable
     }
     while candidateIndex < rendererCandidates.count {
       let candidate = rendererCandidates[candidateIndex]
@@ -852,13 +862,13 @@ final class OutputSession {
         rendererCandidates = []
         failSession(reason: "rendererSelectionUnavailable")
         return .unavailable
-      case .failed(_, let message):
+      case .failed(let status, let message):
         let hasNext = candidateIndex + 1 < rendererCandidates.count
-        if hasNext && isRetryableRendererFailure(message: message) {
+        if hasNext && isRetryableRendererFailure(candidate: candidate, message: message) {
           candidateIndex += 1
           continue
         }
-        failSession(reason: "rendererCreateFailed:\(candidate):\(message)")
+        failSession(reason: "rendererCreateFailed:\(candidate):\(message):status=\(status)")
         return .failed
       }
     }
@@ -866,10 +876,13 @@ final class OutputSession {
     return .failed
   }
 
-  /// Only "unsupported / not compiled" failures may be retried with the legacy
-  /// `gpu` renderer. Invalid parameters, lost GL context and ABI mismatches are
-  /// not retried blindly.
-  private func isRetryableRendererFailure(message: String) -> Bool {
+  /// `auto` explicitly allows one fallback from `gpu-next` to the legacy `gpu`
+  /// renderer. The legacy renderer may still support SDR after a gpu-next
+  /// initialization failure, so a generic mpv error must not stop that retry.
+  private func isRetryableRendererFailure(candidate: String, message: String) -> Bool {
+    if candidate == "gpu-next" {
+      return true
+    }
     let lower = message.lowercased()
     if lower.contains("renderer") || lower.contains("unsupported") || lower.contains("not implemented") ||
         lower.contains("gpu-next") || lower.contains("libplacebo") {

@@ -19,6 +19,10 @@
  * client API version macro instead: older headers (< 2.7) exclude the code that
  * names the enum constant entirely, new headers compile it by name (the value
  * is never hardcoded).
+ *
+ * CocoaPods uses the bundled Mpv framework headers on macOS via
+ * MEDIA_KIT_VIDEO_COMPAT_USE_MPV_FRAMEWORK; the checked-in Headers/mpv
+ * snapshot is only a fallback for third-party builds without a framework.
  */
 #define MEDIA_KIT_VIDEO_MIN_CLIENT_API_MAJOR 2
 #define MEDIA_KIT_VIDEO_MIN_CLIENT_API_MINOR 7
@@ -59,18 +63,28 @@ int media_kit_video_renderer_parameter_supported(void) {
   return MEDIA_KIT_VIDEO_HAS_RENDERER_PARAM;
 }
 
-static int media_kit_video_api_version_compatible(uint64_t version) {
+/*
+ * The client API guarantees 2.x compatibility across minor versions. Some
+ * bundled libmpv builds use a newer minor API, so compare major and minor
+ * independently rather than assuming the runtime is exactly 2.7.
+ */
+static int media_kit_video_runtime_renderer_parameter_available(uint64_t version) {
   const uint64_t major = (version >> 16) & 0xffff;
   const uint64_t minor = version & 0xffff;
-  return major == MEDIA_KIT_VIDEO_MIN_CLIENT_API_MAJOR &&
-         minor >= MEDIA_KIT_VIDEO_MIN_CLIENT_API_MINOR;
+  if (major < MEDIA_KIT_VIDEO_MIN_CLIENT_API_MAJOR) {
+    return 0;
+  }
+  if (major > MEDIA_KIT_VIDEO_MIN_CLIENT_API_MAJOR) {
+    return 1;
+  }
+  return minor >= MEDIA_KIT_VIDEO_MIN_CLIENT_API_MINOR;
 }
 
 int media_kit_video_renderer_selection_available(void) {
   if (!media_kit_video_renderer_parameter_supported()) {
     return 0;
   }
-  return media_kit_video_api_version_compatible(
+  return media_kit_video_runtime_renderer_parameter_available(
     (uint64_t)mpv_client_api_version());
 }
 

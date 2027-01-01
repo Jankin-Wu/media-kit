@@ -69,7 +69,10 @@ enum MpvBridge {
       return "rendererSelectionUnavailable"
     }
     if let message = media_kit_video_error_string(status) {
-      return String(cString: message)
+      let text = String(cString: message)
+      if !text.isEmpty && text != "unknown mpv error" {
+        return "\(text)(status=\(status))"
+      }
     }
     return "mpv error \(status)"
   }
