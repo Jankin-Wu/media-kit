@@ -432,14 +432,33 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
         if (eglInitialize(self->egl_display, &major, &minor)) {
           gboolean has_surfaceless = epoxy_has_egl_extension(
               self->egl_display, "EGL_KHR_surfaceless_context");
-          // Prefer desktop OpenGL: gpu-next (libplacebo) cannot render into an
-          // OpenGL ES 3.0 context. Fall back to GLES if desktop GL is absent.
-          config = choose_gl_egl_config(self->egl_display, !has_surfaceless);
-          if (config != NULL) {
-            use_desktop_gl = TRUE;
-          } else {
+          // Prefer hardware rendering. Try desktop OpenGL core first: libmpv's
+          // gpu-next (libplacebo) cannot render into the GLES 3.0 contexts
+          // some drivers provide (e.g. Mesa virgl). If desktop GL is absent or
+          // its context cannot be created, fall back to GLES hardware
+          // rendering; S/W rendering remains the last resort.
+          EGLConfig gl_config =
+              choose_gl_egl_config(self->egl_display, !has_surfaceless);
+          if (gl_config != NULL) {
+            self->egl_context =
+                create_isolated_gl_context(self->egl_display, gl_config);
+            if (self->egl_context != EGL_NO_CONTEXT) {
+              config = gl_config;
+              use_desktop_gl = TRUE;
+            }
+          }
+          if (self->egl_context == EGL_NO_CONTEXT) {
             eglBindAPI(EGL_OPENGL_ES_API);
-            config = choose_es_egl_config(self->egl_display, !has_surfaceless);
+            EGLConfig es_config =
+                choose_es_egl_config(self->egl_display, !has_surfaceless);
+            if (es_config != NULL) {
+              self->egl_context =
+                  create_isolated_es_context(self->egl_display, es_config);
+              if (self->egl_context != EGL_NO_CONTEXT) {
+                config = es_config;
+                use_desktop_gl = FALSE;
+              }
+            }
           }
           if (config != NULL && !has_surfaceless) {
             const EGLint pbuffer_attribs[] = {
@@ -468,10 +487,12 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
     }
 
     if (self->egl_display != EGL_NO_DISPLAY && config != NULL) {
-      self->egl_context =
-          use_desktop_gl
-              ? create_isolated_gl_context(self->egl_display, config)
-              : create_isolated_es_context(self->egl_display, config);
+      if (self->egl_context == EGL_NO_CONTEXT) {
+        self->egl_context =
+            use_desktop_gl
+                ? create_isolated_gl_context(self->egl_display, config)
+                : create_isolated_es_context(self->egl_display, config);
+      }
 
       if (self->egl_context != EGL_NO_CONTEXT) {
         gboolean made_current =
