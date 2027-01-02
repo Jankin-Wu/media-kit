@@ -611,6 +611,11 @@ final class OutputSession {
 
   /// Applies the color configuration for the current display/source/intent and
   /// reports `colorApplied` or `colorRejected`. Returns whether it succeeded.
+  ///
+  /// The caller must hold `session.lock`. On a non-main thread the lock is
+  /// released across the `DispatchQueue.main.sync` hop: the main thread takes
+  /// `session.lock` in viewGeometryChanged/attachView, so holding the lock
+  /// while blocked on main deadlocks the main thread against the render queue.
   @discardableResult
   private func applyColorForCurrentStateLocked(force: Bool) -> Bool {
     if !force, appliedColorRevision == colorRevision, colorRevision != 0 {
@@ -627,16 +632,18 @@ final class OutputSession {
       intent: colorIntent,
       hlgValidated: false
     )
-    // Setting mpv properties is a non-render libmpv call; always do it from
-    // the main thread so it can never deadlock the render path.
+    let requestedRevision = colorRevision
     let ok: Bool
     if Thread.isMainThread {
       ok = DisplayColorPolicy.apply(config, to: mpvHandle)
     } else {
+      lock.unlock()
       ok = DispatchQueue.main.sync { DisplayColorPolicy.apply(config, to: mpvHandle) }
+      lock.lock()
+      guard !released else { return false }
     }
     if ok {
-      appliedColorRevision = colorRevision
+      appliedColorRevision = requestedRevision
       outputTransfer = config.targetTransfer
       outputPrimaries = config.targetPrimaries
       DispatchQueue.main.async { [weak self] in
@@ -647,7 +654,7 @@ final class OutputSession {
         self.requestRedraw(layer)
       }
       emit(event: "colorApplied", payload: [
-        "revision": colorRevision,
+        "revision": requestedRevision,
         "targetPrimaries": config.targetPrimaries,
         "targetTransfer": config.targetTransfer,
         "edr": config.edr,
@@ -656,7 +663,7 @@ final class OutputSession {
       emitStatus()
     } else {
       emit(event: "colorRejected", payload: [
-        "revision": colorRevision,
+        "revision": requestedRevision,
         "reason": "mpvPropertyRejected",
       ])
     }
@@ -744,6 +751,12 @@ final class OutputSession {
       if applyColorForCurrentStateLocked(force: false) {
         renderDirty = true
         forceNextDraw = true
+      }
+      // applyColorForCurrentStateLocked dropped `session.lock` while waiting on
+      // the main thread; release() may have run meanwhile.
+      guard !released, self.renderer != nil else {
+        lock.unlock()
+        return skipped(contextChanged)
       }
     }
     let needPropertyRefresh = mediaVideoSize == nil || cachedSourceTransfer == nil
