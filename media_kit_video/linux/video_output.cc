@@ -120,6 +120,83 @@ static EGLDisplay get_gdk_egl_display() {
   return egl_display;
 }
 
+// Desktop OpenGL config for the isolated mpv context. libmpv's gpu-next
+// renderer (libplacebo) does not support OpenGL ES 3.0 contexts: every frame
+// fails to render and the FBO keeps libplacebo's magenta error output. Prefer
+// a desktop OpenGL core profile context and fall back to GLES only when the
+// platform cannot provide one.
+static EGLConfig choose_gl_egl_config(EGLDisplay egl_display,
+                                      gboolean require_pbuffer) {
+  EGLConfig config = NULL;
+  EGLint num_configs = 0;
+
+  if (require_pbuffer) {
+    const EGLint pbuffer_attribs[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_NONE,
+    };
+    if (eglChooseConfig(egl_display, pbuffer_attribs, &config, 1,
+                        &num_configs) &&
+        num_configs > 0) {
+      return config;
+    }
+  }
+
+  const EGLint config_attribs[] = {
+      EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+      EGL_RED_SIZE, 8,
+      EGL_GREEN_SIZE, 8,
+      EGL_BLUE_SIZE, 8,
+      EGL_ALPHA_SIZE, 8,
+      EGL_NONE,
+  };
+  if (eglChooseConfig(egl_display, config_attribs, &config, 1, &num_configs) &&
+      num_configs > 0) {
+    return config;
+  }
+
+  const EGLint minimal_attribs[] = {
+      EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+      EGL_NONE,
+  };
+  if (eglChooseConfig(egl_display, minimal_attribs, &config, 1, &num_configs) &&
+      num_configs > 0) {
+    return config;
+  }
+
+  return NULL;
+}
+
+static EGLContext create_isolated_gl_context(EGLDisplay egl_display,
+                                             EGLConfig config) {
+  // Request a desktop OpenGL core profile context (3.3 is the minimum for
+  // libmpv's gpu-next; try 4.0 first where available).
+  eglBindAPI(EGL_OPENGL_API);
+  const EGLint gl4_attribs[] = {
+      EGL_CONTEXT_MAJOR_VERSION, 4,
+      EGL_CONTEXT_MINOR_VERSION, 0,
+      EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+      EGL_NONE,
+  };
+  EGLContext context =
+      eglCreateContext(egl_display, config, EGL_NO_CONTEXT, gl4_attribs);
+  if (context != EGL_NO_CONTEXT) {
+    return context;
+  }
+  const EGLint gl3_attribs[] = {
+      EGL_CONTEXT_MAJOR_VERSION, 3,
+      EGL_CONTEXT_MINOR_VERSION, 3,
+      EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+      EGL_NONE,
+  };
+  return eglCreateContext(egl_display, config, EGL_NO_CONTEXT, gl3_attribs);
+}
+
 static EGLConfig choose_es_egl_config(EGLDisplay egl_display,
                                       gboolean require_pbuffer) {
   EGLConfig config = NULL;
@@ -322,6 +399,7 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
     EGLSurface flutter_read_surface = eglGetCurrentSurface(EGL_READ);
 
     EGLConfig config = NULL;
+    gboolean use_desktop_gl = FALSE;
     gboolean has_current_flutter_context =
         flutter_display != EGL_NO_DISPLAY && flutter_context != EGL_NO_CONTEXT;
 
@@ -352,10 +430,17 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
         EGLint major = 0;
         EGLint minor = 0;
         if (eglInitialize(self->egl_display, &major, &minor)) {
-          eglBindAPI(EGL_OPENGL_ES_API);
           gboolean has_surfaceless = epoxy_has_egl_extension(
               self->egl_display, "EGL_KHR_surfaceless_context");
-          config = choose_es_egl_config(self->egl_display, !has_surfaceless);
+          // Prefer desktop OpenGL: gpu-next (libplacebo) cannot render into an
+          // OpenGL ES 3.0 context. Fall back to GLES if desktop GL is absent.
+          config = choose_gl_egl_config(self->egl_display, !has_surfaceless);
+          if (config != NULL) {
+            use_desktop_gl = TRUE;
+          } else {
+            eglBindAPI(EGL_OPENGL_ES_API);
+            config = choose_es_egl_config(self->egl_display, !has_surfaceless);
+          }
           if (config != NULL && !has_surfaceless) {
             const EGLint pbuffer_attribs[] = {
                 EGL_WIDTH, 1,
@@ -383,7 +468,10 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
     }
 
     if (self->egl_display != EGL_NO_DISPLAY && config != NULL) {
-      self->egl_context = create_isolated_es_context(self->egl_display, config);
+      self->egl_context =
+          use_desktop_gl
+              ? create_isolated_gl_context(self->egl_display, config)
+              : create_isolated_es_context(self->egl_display, config);
 
       if (self->egl_context != EGL_NO_CONTEXT) {
         gboolean made_current =
@@ -448,8 +536,9 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                   self);
               hardware_acceleration_supported = TRUE;
               g_print(
-                  "media_kit: VideoOutput: H/W rendering with isolated EGL "
-                  "context.\n");
+                  "media_kit: VideoOutput: H/W rendering with isolated %s EGL "
+                  "context.\n",
+                  use_desktop_gl ? "OpenGL" : "GLES");
             } else {
               g_printerr(
                   "media_kit: VideoOutput: Failed to create "
