@@ -156,6 +156,9 @@ final class PlaybackGLLayer: CAMetalLayer {
   private var slotWidth = 0
   private var slotHeight = 0
   private var nextSlotIndex = 0
+  /// Color space tag applied to newly created IOSurface slots on `renderQueue`
+  /// (mirrors `colorspace` without reading CAMetalLayer properties off-main).
+  private var surfaceColorSpace: CGColorSpace?
 
   // Main-thread presentation coalescing (protected by `stateLock`).
   private var pendingSlot: SurfaceSlot?
@@ -216,14 +219,26 @@ final class PlaybackGLLayer: CAMetalLayer {
   }
 
   override init(layer: Any) {
+    // Core Animation calls `init(layer:)` to construct presentation-layer
+    // copies (e.g. while resolving `actionForKey:` during cross-screen moves).
+    // Presentation copies must inherit pixelFormat/colorspace/drawableSize/EDR
+    // from `super.init(layer:)` and never re-run commonSetup(): mutating those
+    // properties on a half-initialized CA copy crashes in
+    // `-[CAMetalLayer setPixelFormat:]` reading `colorspace`. Presentation
+    // copies also never render, so reuse the source queue instead of creating
+    // a Metal command queue and CGL context per transient copy.
+    let other = layer as? PlaybackGLLayer
     drawHandler = { _, _, _, _ in DrawResult(rendered: false, skipped: true, contextChanged: false) }
     canDrawHandler = nil
     glPixelFormat = nil
     context = nil
-    renderQueue = DispatchQueue(label: "com.alexmercerind.media_kit_video.composition.surface")
-    commandQueue = MTLCreateSystemDefaultDevice()?.makeCommandQueue()
+    renderQueue = other?.renderQueue
+      ?? DispatchQueue(label: "com.alexmercerind.media_kit_video.composition.surface.copy")
+    commandQueue = other?.commandQueue
+    wantsEDR = other?.wantsEDR ?? false
+    colorSpaceLabel = other?.colorSpaceLabel
+    surfaceColorSpace = nil
     super.init(layer: layer)
-    commonSetup()
   }
 
   required init?(coder: NSCoder) {
@@ -240,10 +255,12 @@ final class PlaybackGLLayer: CAMetalLayer {
   deinit {
     // slots are captured on the main thread; Metal textures are ARC-managed and
     // safe to release on any queue, GL ids are deleted on renderQueue with ctx current.
+    // Presentation copies own no GL/Metal resources and skip the queue hop.
     let slotsToClean = slots
     let ctx = context
     let pf = glPixelFormat
     let queue = renderQueue
+    guard ctx != nil || pf != nil || !slotsToClean.isEmpty else { return }
     queue.async {
       if let ctx = ctx {
         CGLSetCurrentContext(ctx)
@@ -277,19 +294,30 @@ final class PlaybackGLLayer: CAMetalLayer {
       "bounds": NSNull(),
       "position": NSNull(),
       "sublayerTransform": NSNull(),
+      "contentsScale": NSNull(),
     ]
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
     colorspace = PlaybackGLLayer.defaultColorSpace
+    CATransaction.commit()
     applyDynamicRange()
   }
 
   private func applyLayerColorSpace(_ colorSpace: CGColorSpace) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
     colorspace = colorSpace
+    CATransaction.commit()
     applyDynamicRange()
   }
 
   private func applyDynamicRange() {
     // `wantsExtendedDynamicRangeContent` is deprecated on macOS 26 but is still
     // what enables the layer's PQ -> EDR mapping for CAMetalLayer drawables.
+    // `preferredDynamicRange` is animatable: always disable implicit actions so
+    // cross-screen color/headroom updates never build presentation animations.
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
     wantsExtendedDynamicRangeContent = wantsEDR
     if #available(macOS 26.0, *) {
       preferredDynamicRange = wantsEDR ? .high : .standard
@@ -297,30 +325,41 @@ final class PlaybackGLLayer: CAMetalLayer {
     } else if #available(macOS 15.0, *), wantsEDR {
       toneMapMode = .never
     }
+    CATransaction.commit()
   }
 
   private func applyColorSpaceToSurfaces(_ colorSpace: CGColorSpace) {
+    surfaceColorSpace = colorSpace
     guard let plist = colorSpace.copyPropertyList() as CFTypeRef? else { return }
     for slot in slots {
       IOSurfaceSetValue(slot.surface, kIOSurfaceColorSpace, plist)
     }
   }
 
-  /// Updates the target pixel dimensions and drawable size.
+  /// Updates the target pixel dimensions and drawable size. Must be called on
+  /// the main thread. Never leaves implicit actions enabled on `contentsScale`:
+  /// an animated `contentsScale` change forces Core Animation to build a
+  /// presentation layer mid screen transition.
   func updateDrawable(pixelWidth: Int, pixelHeight: Int, scale: CGFloat) {
-    if contentsScale != scale {
-      contentsScale = scale
-    }
     stateLock.lock()
     let changed = targetPixelWidth != pixelWidth || targetPixelHeight != pixelHeight
     targetPixelWidth = pixelWidth
     targetPixelHeight = pixelHeight
     stateLock.unlock()
-    if pixelWidth > 0, pixelHeight > 0 {
-      let size = CGSize(width: pixelWidth, height: pixelHeight)
-      if drawableSize != size {
+
+    let size = CGSize(width: pixelWidth, height: pixelHeight)
+    let needsContentsScale = contentsScale != scale
+    let needsDrawableSize = pixelWidth > 0 && pixelHeight > 0 && drawableSize != size
+    if needsContentsScale || needsDrawableSize {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      if needsContentsScale {
+        contentsScale = scale
+      }
+      if needsDrawableSize {
         drawableSize = size
       }
+      CATransaction.commit()
     }
     if changed && pixelWidth > 0 && pixelHeight > 0 {
       requestRender()
@@ -413,13 +452,17 @@ final class PlaybackGLLayer: CAMetalLayer {
     guard let slot = slot, let commandQueue = commandQueue else { return }
 
     let desiredSize = CGSize(width: slot.width, height: slot.height)
+    // Set drawableSize in its own disabled-actions transaction and commit it
+    // BEFORE nextDrawable(): never hold a CATransaction open across a blocking
+    // nextDrawable() wait during a cross-screen display transition.
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     if drawableSize != desiredSize {
       drawableSize = desiredSize
     }
+    CATransaction.commit()
+
     guard let drawable = nextDrawable() else {
-      CATransaction.commit()
       // Drawable pool momentarily busy (e.g. paused so no follow-up render is
       // queued): retry once shortly after so the completed frame still lands.
       if !isRetry {
@@ -442,15 +485,21 @@ final class PlaybackGLLayer: CAMetalLayer {
       return
     }
 
+    // During cross-screen scale changes a drawable of the previous size can
+    // still be returned once; blit.copy requires identical dimensions, so drop
+    // this drawable instead of tripping a Metal validation failure.
+    guard drawable.texture.width == slot.width, drawable.texture.height == slot.height else {
+      requestRender()
+      return
+    }
+
     guard let cb = commandQueue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() else {
-      CATransaction.commit()
       return
     }
     blit.copy(from: slot.metalTexture, to: drawable.texture)
     blit.endEncoding()
     cb.present(drawable)
     cb.commit()
-    CATransaction.commit()
   }
 
   /// Must be called on `renderQueue` with `context` current.
@@ -540,7 +589,7 @@ final class PlaybackGLLayer: CAMetalLayer {
       glDeleteTextures(1, &texture)
       return nil
     }
-    if let plist = colorspace?.copyPropertyList() as CFTypeRef? {
+    if let plist = (surfaceColorSpace ?? PlaybackGLLayer.defaultColorSpace).copyPropertyList() as CFTypeRef? {
       IOSurfaceSetValue(surface, kIOSurfaceColorSpace, plist)
     }
     return SurfaceSlot(
