@@ -161,13 +161,15 @@ struct ColorIntent {
 /// Decides the output color configuration from display capability, source
 /// metadata and viewer intent. Never guesses PQ: unknown metadata stays SDR.
 enum DisplayColorPolicy {
-  /// Decides the configuration. HLG is only converted to PQ after sample
-  /// validation; the first version maps HLG to SDR.
+  /// Decides the configuration. PQ and BT.2020 HLG are both output as absolute
+  /// PQ light on the PQ-tagged EDR layer: mpv converts HLG to PQ through
+  /// libplacebo's HLG OOTF, which scales the HLG nominal peak to mpv's
+  /// `target-peak`, so HLG output is only correct with an explicit target peak
+  /// (see the HLG branch below). Other/unknown sources stay SDR.
   static func decide(
     display: DisplayCapability,
     source: SourceColorMetadata,
-    intent: ColorIntent,
-    hlgValidated: Bool
+    intent: ColorIntent
   ) -> DisplayColorConfiguration {
     let forceSdr = intent.forceSdr || intent.range == "forceSdr"
     if forceSdr || !display.hasEDR {
@@ -200,14 +202,21 @@ enum DisplayColorPolicy {
           targetPeak: targetPeak
         )
       }
-      if source.transfer == "hlg" && source.isBT2020 && hlgValidated {
+      if source.transfer == "hlg" && source.isBT2020 {
+        // HLG (ARIB STD-B67 / BT.2100) is display-referred: mpv's HLG -> PQ
+        // conversion applies the HLG OOTF with the target peak as the nominal
+        // HLG display luminance. Passing `auto` from a libmpv render context
+        // (no display attached) falls back to 10000 nits and blows out 100%
+        // signal, so always give mpv an explicit peak: the display's HDR peak
+        // when known, otherwise HLG's nominal 1000-nit reference display.
+        let hlgPeak = display.peakHDRLuminance.map(String.init) ?? "1000"
         return DisplayColorConfiguration(
           targetPrimaries: "bt.2020",
           targetTransfer: "pq",
           edr: true,
           layerColorSpace: "itur_2100_PQ",
           disableAutoICC: true,
-          targetPeak: targetPeak
+          targetPeak: hlgPeak
         )
       }
     }

@@ -17,6 +17,7 @@ struct SourceColorMetadata {
   std::string transfer;
   std::string primaries;
   bool isPQ() const { return transfer == "pq"; }
+  bool isHLG() const { return transfer == "hlg"; }
   bool isBT2020() const { return primaries == "bt.2020"; }
 };
 
@@ -35,9 +36,12 @@ struct DisplayColorConfiguration {
   std::string targetPeak = "auto";
 };
 
-// Decides output transfer. Never guesses PQ: HLG maps to SDR (hlgValidated
-// is false in v1), unknown metadata stays SDR, and non-BT.2020 PQ is tone-mapped
-// to SDR because Windows DXGI PQ swapchains are BT.2020 containers.
+// Decides output transfer. Never guesses PQ: unknown metadata stays SDR, and
+// non-BT.2020 PQ is tone-mapped to SDR because Windows DXGI PQ swapchains are
+// BT.2020 containers. BT.2020 HLG is converted by mpv to PQ on the same
+// BT.2020/PQ swapchain; mpv's HLG OOTF uses `target-peak` as the nominal HLG
+// display luminance, so HLG always gets an explicit peak (the display peak
+// when known, otherwise HLG's nominal 1000-nit reference display).
 inline DisplayColorConfiguration decideDisplayColor(bool displayHasAdvancedColor,
                                                     int peakNits,
                                                     const SourceColorMetadata& source,
@@ -52,6 +56,15 @@ inline DisplayColorConfiguration decideDisplayColor(bool displayHasAdvancedColor
       cfg.pqOutput = true;
       cfg.disableAutoICC = true;
       cfg.targetPeak = peakNits > 0 ? std::to_string(peakNits) : "auto";
+      return cfg;
+    }
+    if (source.isHLG() && source.isBT2020()) {
+      DisplayColorConfiguration cfg;
+      cfg.targetPrimaries = "bt.2020";
+      cfg.targetTransfer = "pq";
+      cfg.pqOutput = true;
+      cfg.disableAutoICC = true;
+      cfg.targetPeak = peakNits > 0 ? std::to_string(peakNits) : "1000";
       return cfg;
     }
   }

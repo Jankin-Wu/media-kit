@@ -629,8 +629,7 @@ final class OutputSession {
     let config = DisplayColorPolicy.decide(
       display: displayCapability,
       source: source,
-      intent: colorIntent,
-      hlgValidated: false
+      intent: colorIntent
     )
     let requestedRevision = colorRevision
     let ok: Bool
